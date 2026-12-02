@@ -139,6 +139,64 @@ int32_t rmtdesk_launch_msi_installer(const char* msi_path_utf8) {
     return rc > 32 ? RMTDESK_OK : RMTDESK_ERR_PLATFORM;
 }
 
+static const wchar_t* RMTDESK_RUN_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t* RMTDESK_RUN_VALUE = L"RMTDesk";
+
+int32_t rmtdesk_autostart_get(void) {
+    HKEY hkey = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RMTDESK_RUN_KEY, 0, KEY_QUERY_VALUE, &hkey) != ERROR_SUCCESS) {
+        return 0;
+    }
+    DWORD type = 0;
+    DWORD bytes = 0;
+    LONG rc = RegQueryValueExW(hkey, RMTDESK_RUN_VALUE, NULL, &type, NULL, &bytes);
+    RegCloseKey(hkey);
+    return (rc == ERROR_SUCCESS && type == REG_SZ && bytes > sizeof(wchar_t)) ? 1 : 0;
+}
+
+int32_t rmtdesk_autostart_set(int32_t enable) {
+    HKEY hkey = NULL;
+    if (RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            RMTDESK_RUN_KEY,
+            0,
+            NULL,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            NULL,
+            &hkey,
+            NULL
+        ) != ERROR_SUCCESS) {
+        return RMTDESK_ERR_PLATFORM;
+    }
+    LONG rc;
+    if (enable) {
+        wchar_t exe_path[MAX_PATH];
+        DWORD n = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) {
+            RegCloseKey(hkey);
+            return RMTDESK_ERR_PLATFORM;
+        }
+        wchar_t cmd[MAX_PATH + 32];
+        _snwprintf_s(cmd, MAX_PATH + 32, _TRUNCATE, L"\"%s\" --minimized", exe_path);
+        DWORD cb = (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t));
+        rc = RegSetValueExW(hkey, RMTDESK_RUN_VALUE, 0, REG_SZ, (const BYTE*)cmd, cb);
+    } else {
+        rc = RegDeleteValueW(hkey, RMTDESK_RUN_VALUE);
+        if (rc == ERROR_FILE_NOT_FOUND) rc = ERROR_SUCCESS;
+    }
+    RegCloseKey(hkey);
+    return (rc == ERROR_SUCCESS) ? RMTDESK_OK : RMTDESK_ERR_PLATFORM;
+}
+
+int32_t rmtdesk_set_prevent_sleep(int32_t enable) {
+    EXECUTION_STATE flags = enable
+        ? (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+        : ES_CONTINUOUS;
+    EXECUTION_STATE prev = SetThreadExecutionState(flags);
+    return prev != 0 ? RMTDESK_OK : RMTDESK_ERR_PLATFORM;
+}
+
 void rmtdesk_show_error_dialog(const char* title_utf8, const char* message_utf8) {
     wchar_t wtitle[128] = L"RMTDesk";
     wchar_t wmsg[1024] = L"RMTDesk encountered an error.";

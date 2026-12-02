@@ -2,10 +2,13 @@ use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use rmtdesk_proto::session::{map_cross_os_vk, InputEvent, MouseMode};
 use rmtdesk_proto::signaling::OsKind;
 
+use crate::config::MacKeyMapping;
+
 pub struct ViewerInputTracker {
     pub captured_focus: bool,
     pub mouse_mode: MouseMode,
-    pub cross_os_swap: bool,
+    pub mac_key_mapping: MacKeyMapping,
+    pub pass_system_shortcuts: bool,
     last_norm_pos: Option<(f32, f32)>,
     last_pointer_pos: Option<Pos2>,
     prev_modifiers: Modifiers,
@@ -16,7 +19,8 @@ impl Default for ViewerInputTracker {
         Self {
             captured_focus: false,
             mouse_mode: MouseMode::Absolute,
-            cross_os_swap: true,
+            mac_key_mapping: MacKeyMapping::SwapCtrlCmd,
+            pass_system_shortcuts: true,
             last_norm_pos: None,
             last_pointer_pos: None,
             prev_modifiers: Modifiers::NONE,
@@ -87,7 +91,11 @@ impl ViewerInputTracker {
             ];
             for (was, now, raw_vk, ext) in mod_pairs {
                 if was != now {
-                    let vk = map_cross_os_vk(raw_vk, local_os, remote_os, self.cross_os_swap);
+                    if !self.pass_system_shortcuts && (raw_vk == 0x5B || raw_vk == 0x5C) {
+                        continue;
+                    }
+                    let swap = self.mac_key_mapping == MacKeyMapping::SwapCtrlCmd;
+                    let vk = map_cross_os_vk(raw_vk, local_os, remote_os, swap);
                     out.push(InputEvent::Key {
                         vk,
                         extended: ext || vk == 0x5B || vk == 0x5C,
@@ -169,8 +177,15 @@ impl ViewerInputTracker {
                             out.push(InputEvent::ReleaseAll);
                             return;
                         }
+                        if !self.pass_system_shortcuts
+                            && mods.alt
+                            && matches!(key, Key::Tab | Key::F4)
+                        {
+                            continue;
+                        }
                         if let Some((raw_vk, ext)) = egui_key_to_vk(key) {
-                            let vk = map_cross_os_vk(raw_vk, local_os, remote_os, self.cross_os_swap);
+                            let swap = self.mac_key_mapping == MacKeyMapping::SwapCtrlCmd;
+                            let vk = map_cross_os_vk(raw_vk, local_os, remote_os, swap);
                             out.push(InputEvent::Key {
                                 vk,
                                 extended: ext,

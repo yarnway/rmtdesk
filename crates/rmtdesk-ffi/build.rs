@@ -41,8 +41,8 @@ fn main() {
                 .compile("rmtdesk_hal");
 
             for lib in [
-                "user32", "gdi32", "comdlg32", "winhttp", "ole32", "oleaut32", "uuid", "shell32",
-                "crypt32", "d3d11", "dxgi", "dxguid", "mfplat", "mf", "mfuuid",
+                "advapi32", "user32", "gdi32", "comdlg32", "winhttp", "ole32", "oleaut32", "uuid",
+                "shell32", "crypt32", "d3d11", "dxgi", "dxguid", "mfplat", "mf", "mfuuid",
             ] {
                 println!("cargo:rustc-link-lib={}", lib);
             }

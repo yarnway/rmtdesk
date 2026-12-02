@@ -56,6 +56,18 @@ pub fn launch_msi_installer(msi_path: &std::path::Path) -> Result<(), FfiError> 
     FfiError::from_code(unsafe { sys::rmtdesk_launch_msi_installer(cstr.as_ptr()) })
 }
 
+pub fn autostart_is_enabled() -> bool {
+    unsafe { sys::rmtdesk_autostart_get() != 0 }
+}
+
+pub fn set_autostart(enable: bool) -> Result<(), FfiError> {
+    FfiError::from_code(unsafe { sys::rmtdesk_autostart_set(if enable { 1 } else { 0 }) })
+}
+
+pub fn set_prevent_sleep(enable: bool) -> Result<(), FfiError> {
+    FfiError::from_code(unsafe { sys::rmtdesk_set_prevent_sleep(if enable { 1 } else { 0 }) })
+}
+
 pub fn show_error_dialog(title: &str, message: &str) {
     let t = CString::new(title).unwrap_or_else(|_| CString::new("RMTDesk").unwrap());
     let m = CString::new(message).unwrap_or_else(|_| CString::new("Unexpected error").unwrap());

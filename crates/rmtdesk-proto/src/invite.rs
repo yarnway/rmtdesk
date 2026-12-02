@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use rand::rngs::OsRng;
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
@@ -14,6 +15,8 @@ pub const RATE_LIMIT_MAX_FAILURES: usize = 5;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum InviteError {
+    #[error("对方已关闭「允许他人远程协助」")]
+    RemoteAssistDisabled,
     #[error("当前未开启远程协助或验证码已失效")]
     NoActiveInvitation,
     #[error("验证码已过期，请被控方重新生成")]
@@ -24,9 +27,51 @@ pub enum InviteError {
     WrongCode,
 }
 
+/// Security policy controlling how remote peers authenticate to this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RemoteAuthMode {
+    /// Requires a valid temporary or custom code AND interactive local manual approval.
+    #[default]
+    CodeAndManualConfirm,
+    /// Allows connection requests without a pre-shared code, ALWAYS requiring manual approval.
+    ManualConfirmOnly,
+    /// Only accepts the rolling 8-digit temporary code (single-use).
+    TemporaryCode,
+    /// Only accepts the user-defined permanent custom code (supports unattended auto-accept).
+    CustomCode,
+}
+
+impl RemoteAuthMode {
+    pub const ALL: [Self; 4] = [
+        Self::CodeAndManualConfirm,
+        Self::ManualConfirmOnly,
+        Self::TemporaryCode,
+        Self::CustomCode,
+    ];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::CodeAndManualConfirm => "验证码 + 本机手动确认",
+            Self::ManualConfirmOnly => "仅本机手动确认",
+            Self::TemporaryCode => "仅临时验证码",
+            Self::CustomCode => "自定义永久验证码",
+        }
+    }
+
+    pub fn desc_zh(self) -> &'static str {
+        match self {
+            Self::CodeAndManualConfirm => "验证有效验证码后，仍需在本机弹窗手动点击同意",
+            Self::ManualConfirmOnly => "对方输入设备 ID 即可发起请求，需本机弹窗手动同意",
+            Self::TemporaryCode => "仅允许使用 8 位动态临时验证码，单次连接后自动刷新",
+            Self::CustomCode => "仅允许使用自定义固定验证码，可配合免确认实现无人值守",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthGrantKind {
     OneTimeCode,
+    ManualConfirmOnly,
     PermanentCode { auto_accept: bool },
     ReconnectToken,
 }
@@ -110,10 +155,10 @@ pub fn parse_invite_text(text: &str) -> Option<(DeviceId, String)> {
     Some((id, code.to_string()))
 }
 
-/// Host-side authenticator supporting BOTH temporary 8-digit verification code
-/// and user-defined permanent verification code (like a permanent password), with shared rate limiting.
-#[derive(Default)]
+/// Host-side authenticator enforcing remote assist toggle, 4 auth modes, and shared rate limiting.
 pub struct InviteManager {
+    allow_remote_assist: bool,
+    auth_mode: RemoteAuthMode,
     active: Option<Invitation>,
     permanent_code: Option<String>,
     permanent_auto_accept: bool,
@@ -121,9 +166,39 @@ pub struct InviteManager {
     failures: Vec<Instant>,
 }
 
+impl Default for InviteManager {
+    fn default() -> Self {
+        Self {
+            allow_remote_assist: true,
+            auth_mode: RemoteAuthMode::CodeAndManualConfirm,
+            active: None,
+            permanent_code: None,
+            permanent_auto_accept: false,
+            reconnect_token: None,
+            failures: Vec::new(),
+        }
+    }
+}
+
 impl InviteManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_allow_remote_assist(&mut self, allow: bool) {
+        self.allow_remote_assist = allow;
+    }
+
+    pub fn allow_remote_assist(&self) -> bool {
+        self.allow_remote_assist
+    }
+
+    pub fn set_auth_mode(&mut self, mode: RemoteAuthMode) {
+        self.auth_mode = mode;
+    }
+
+    pub fn auth_mode(&self) -> RemoteAuthMode {
+        self.auth_mode
     }
 
     pub fn generate(&mut self) -> &Invitation {
@@ -165,7 +240,6 @@ impl InviteManager {
         }
         if bool::from(stored.token.ct_eq(submitted)) {
             let grant = stored.grant.clone();
-            // Rotate TTL on successful resume so subsequent hops also stay protected
             if let Some(ref mut rt) = self.reconnect_token {
                 rt.expires_at = Instant::now() + RECONNECT_TOKEN_TTL;
             }
@@ -205,41 +279,63 @@ impl InviteManager {
             .retain(|t| now.saturating_duration_since(*t) < RATE_LIMIT_WINDOW);
     }
 
-    /// Constant-time check against active 8-digit temporary code (consumed immediately)
-    /// or user-defined permanent verification code (remains valid across sessions).
+    /// Constant-time authentication enforcing `allow_remote_assist` and `auth_mode`.
     pub fn verify_and_consume(&mut self, submitted_code: &str) -> Result<AuthGrantKind, InviteError> {
+        if !self.allow_remote_assist {
+            return Err(InviteError::RemoteAssistDisabled);
+        }
+
         self.prune_failures();
         if self.failures.len() >= RATE_LIMIT_MAX_FAILURES {
             return Err(InviteError::RateLimited);
         }
 
+        if self.auth_mode == RemoteAuthMode::ManualConfirmOnly {
+            return Ok(AuthGrantKind::ManualConfirmOnly);
+        }
+
         let actual = submitted_code.trim().as_bytes();
         let mut had_expired = false;
 
-        if let Some(inv) = self.active.as_ref() {
-            if inv.is_expired() {
-                self.active = None;
-                had_expired = true;
-            } else {
-                let expected = inv.code.as_bytes();
-                if expected.len() == actual.len() && bool::from(expected.ct_eq(actual)) {
+        let check_temp = matches!(
+            self.auth_mode,
+            RemoteAuthMode::CodeAndManualConfirm | RemoteAuthMode::TemporaryCode
+        );
+        let check_perm = matches!(
+            self.auth_mode,
+            RemoteAuthMode::CodeAndManualConfirm | RemoteAuthMode::CustomCode
+        );
+
+        if check_temp {
+            if let Some(inv) = self.active.as_ref() {
+                if inv.is_expired() {
                     self.active = None;
-                    return Ok(AuthGrantKind::OneTimeCode);
+                    had_expired = true;
+                } else {
+                    let expected = inv.code.as_bytes();
+                    if expected.len() == actual.len() && bool::from(expected.ct_eq(actual)) {
+                        self.active = None;
+                        return Ok(AuthGrantKind::OneTimeCode);
+                    }
                 }
             }
         }
 
-        if let Some(ref pwd) = self.permanent_code {
-            let expected = pwd.as_bytes();
-            if expected.len() == actual.len() && bool::from(expected.ct_eq(actual)) {
-                return Ok(AuthGrantKind::PermanentCode {
-                    auto_accept: self.permanent_auto_accept,
-                });
+        if check_perm {
+            if let Some(ref pwd) = self.permanent_code {
+                let expected = pwd.as_bytes();
+                if expected.len() == actual.len() && bool::from(expected.ct_eq(actual)) {
+                    let auto_accept = self.auth_mode == RemoteAuthMode::CustomCode
+                        && self.permanent_auto_accept;
+                    return Ok(AuthGrantKind::PermanentCode { auto_accept });
+                }
             }
         }
 
         self.failures.push(Instant::now());
-        if self.active.is_none() && self.permanent_code.is_none() {
+        let no_available_secret =
+            (!check_temp || self.active.is_none()) && (!check_perm || self.permanent_code.is_none());
+        if no_available_secret {
             if had_expired {
                 Err(InviteError::Expired)
             } else {

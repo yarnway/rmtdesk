@@ -149,6 +149,9 @@ void rmtdesk_show_error_dialog(const char* title_utf8, const char* message_utf8)
 int32_t rmtdesk_pick_file_utf8(char* out_path, uint32_t cap);
 int32_t rmtdesk_open_url(const char* url_utf8);
 int32_t rmtdesk_launch_msi_installer(const char* msi_path_utf8);
+int32_t rmtdesk_autostart_get(void);
+int32_t rmtdesk_autostart_set(int32_t enable);
+int32_t rmtdesk_set_prevent_sleep(int32_t enable);
 
 /* --- Native System Tray (Windows Shell_NotifyIconW / macOS NSStatusItem) --- */
 #define RMTDESK_TRAY_EVENT_SHOW    1

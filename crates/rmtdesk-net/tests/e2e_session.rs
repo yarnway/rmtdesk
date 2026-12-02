@@ -103,6 +103,7 @@ async fn e2e_direct_p2p_hw_h264_audio_file_transfer_and_seamless_reconnect() {
                         audio_source: AudioSource::SyntheticTone,
                         file_receive_dir: rdir,
                         auto_clipboard: false,
+                        allow_file_transfer: true,
                         auto_accept: true,
                         auto_accept_allow_control: true,
                         auto_accept_allow_audio: true,
@@ -403,10 +404,11 @@ async fn e2e_udp_relay_and_tcp_relay_tiers_and_unattended_password() {
     wait_online(&viewer_sig).await;
 
     let invites = Arc::new(Mutex::new(InviteManager::new()));
-    invites
-        .lock()
-        .await
-        .set_permanent_code(Some("MyWorkPC#2026".into()), true);
+    {
+        let mut mgr = invites.lock().await;
+        mgr.set_auth_mode(rmtdesk_proto::invite::RemoteAuthMode::CustomCode);
+        mgr.set_permanent_code(Some("MyWorkPC#2026".into()), true);
+    }
 
     let host_id_c = Arc::clone(&host_id);
     let invites_c = Arc::clone(&invites);
@@ -431,6 +433,7 @@ async fn e2e_udp_relay_and_tcp_relay_tiers_and_unattended_password() {
                         audio_source: AudioSource::Disabled,
                         file_receive_dir: std::env::temp_dir(),
                         auto_clipboard: false,
+                        allow_file_transfer: true,
                         auto_accept: false,
                         auto_accept_allow_control: true,
                         auto_accept_allow_audio: false,
@@ -539,6 +542,7 @@ async fn e2e_multi_monitor_switch_all_displays_and_refresh() {
                         audio_source: AudioSource::Disabled,
                         file_receive_dir: std::env::temp_dir(),
                         auto_clipboard: false,
+                        allow_file_transfer: true,
                         auto_accept: true,
                         auto_accept_allow_control: true,
                         auto_accept_allow_audio: false,

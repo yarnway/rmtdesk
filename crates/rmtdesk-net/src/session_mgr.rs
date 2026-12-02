@@ -229,6 +229,8 @@ pub struct HostSessionConfig {
     pub audio_source: AudioSource,
     pub file_receive_dir: PathBuf,
     pub auto_clipboard: bool,
+    /// When false, rejects incoming FileOffer requests from the controlling peer.
+    pub allow_file_transfer: bool,
     /// When true, skips interactive consent dialog (used for unattended password or automated tests)
     pub auto_accept: bool,
     pub auto_accept_allow_control: bool,
@@ -244,6 +246,7 @@ impl Default for HostSessionConfig {
             audio_source: AudioSource::NativeLoopback,
             file_receive_dir: default_receive_dir(),
             auto_clipboard: true,
+            allow_file_transfer: true,
             auto_accept: false,
             auto_accept_allow_control: true,
             auto_accept_allow_audio: true,
@@ -727,7 +730,13 @@ pub async fn run_host_session(
                         }
                     }
                     Ok(SessionMsg::FileOffer { transfer_id, file_name, total_size, sha256 }) => {
-                        if !allow_control {
+                        if !config.allow_file_transfer {
+                            let _ = sender.send_control(&SessionMsg::FileAccept {
+                                transfer_id,
+                                accepted: false,
+                                reason: "被控端已关闭文件互传权限".into(),
+                            }).await;
+                        } else if !allow_control {
                             let _ = sender.send_control(&SessionMsg::FileAccept {
                                 transfer_id,
                                 accepted: false,

@@ -179,6 +179,9 @@ extern "C" {
     pub fn rmtdesk_pick_file_utf8(out_path: *mut c_char, cap: u32) -> i32;
     pub fn rmtdesk_open_url(url_utf8: *const c_char) -> i32;
     pub fn rmtdesk_launch_msi_installer(msi_path_utf8: *const c_char) -> i32;
+    pub fn rmtdesk_autostart_get() -> i32;
+    pub fn rmtdesk_autostart_set(enable: i32) -> i32;
+    pub fn rmtdesk_set_prevent_sleep(enable: i32) -> i32;
 
     pub fn rmtdesk_tray_create(
         icon_rgba: *const u8,

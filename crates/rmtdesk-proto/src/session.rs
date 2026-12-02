@@ -304,6 +304,7 @@ mod tests {
     use crate::identity::{verify_device_signature, DeviceIdentity};
     use crate::invite::{
         format_invite_text, parse_invite_text, AuthGrantKind, InviteError, InviteManager,
+        RemoteAuthMode,
     };
     use crate::signaling::{unwrap_udp_relay, wrap_udp_relay};
 
@@ -374,15 +375,31 @@ mod tests {
         );
 
         mgr.set_permanent_code(Some("Secret123!".into()), true);
+        // Under CodeAndManualConfirm, permanent code is valid but still asks for manual confirm
+        assert_eq!(
+            mgr.verify_and_consume("Secret123!"),
+            Ok(AuthGrantKind::PermanentCode { auto_accept: false })
+        );
+        // Under CustomCode, permanent code supports unattended auto-accept
+        mgr.set_auth_mode(RemoteAuthMode::CustomCode);
         assert_eq!(
             mgr.verify_and_consume("Secret123!"),
             Ok(AuthGrantKind::PermanentCode { auto_accept: true })
         );
-        // Custom permanent code remains valid for subsequent sessions
+        // Under ManualConfirmOnly, empty code is accepted for manual host confirmation
+        mgr.set_auth_mode(RemoteAuthMode::ManualConfirmOnly);
+        assert_eq!(
+            mgr.verify_and_consume(""),
+            Ok(AuthGrantKind::ManualConfirmOnly)
+        );
+        // Disabling remote assist rejects everything immediately
+        mgr.set_allow_remote_assist(false);
         assert_eq!(
             mgr.verify_and_consume("Secret123!"),
-            Ok(AuthGrantKind::PermanentCode { auto_accept: true })
+            Err(InviteError::RemoteAssistDisabled)
         );
+        mgr.set_allow_remote_assist(true);
+        mgr.set_auth_mode(RemoteAuthMode::CustomCode);
 
         for _ in 0..3 {
             let _ = mgr.verify_and_consume("wrongpwd");

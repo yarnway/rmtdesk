@@ -65,6 +65,10 @@ struct Args {
     #[arg(long)]
     embedded_server: bool,
 
+    /// Start minimized to the system tray (used by OS autostart at login)
+    #[arg(long)]
+    minimized: bool,
+
     /// Use synthetic animated desktop capture instead of real monitor (for CI/testing)
     #[arg(long)]
     synthetic_capture: bool,
@@ -193,11 +197,13 @@ fn main() -> eframe::Result<()> {
     let rt_handle = rt.handle().clone();
 
     let initial_size = cfg.clamped_window_size();
+    let start_minimized = args.minimized;
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("RMTDesk")
             .with_title("RMTDesk")
             .with_icon(Arc::new(icon::build_app_icon()))
+            .with_visible(!start_minimized)
             .with_resizable(true)
             .with_minimize_button(true)
             .with_maximize_button(true)
@@ -217,6 +223,7 @@ fn main() -> eframe::Result<()> {
                 cfg,
                 identity,
                 capture_source,
+                start_minimized,
             )))
         }),
     );
@@ -360,6 +367,7 @@ fn run_real_machine_benchmark() {
                             audio_source: AudioSource::SyntheticTone,
                             file_receive_dir: d,
                             auto_clipboard: false,
+                            allow_file_transfer: true,
                             auto_accept: true,
                             auto_accept_allow_control: true,
                             auto_accept_allow_audio: true,

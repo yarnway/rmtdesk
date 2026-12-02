@@ -5,8 +5,40 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use rmtdesk_ffi::platform::{local_appdata_dir, secret_protect, secret_unprotect};
 use rmtdesk_proto::identity::{DeviceId, DeviceIdentity};
+use rmtdesk_proto::invite::RemoteAuthMode;
 use rmtdesk_proto::session::QualityPreset;
 use rmtdesk_proto::signaling::{OsKind, TransportPreference, DEFAULT_SERVER_PORT};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MacKeyMapping {
+    /// Swap Ctrl <-> Command when controlling across Windows and macOS (recommended for copy/paste muscle memory).
+    #[default]
+    SwapCtrlCmd,
+    /// Map Windows key -> Command and keep Ctrl -> Control.
+    WinAsCmd,
+    /// Do not remap modifier keys across OSes.
+    None,
+}
+
+impl MacKeyMapping {
+    pub const ALL: [Self; 3] = [Self::SwapCtrlCmd, Self::WinAsCmd, Self::None];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::SwapCtrlCmd => "Ctrl ↔ Command 互换（推荐）",
+            Self::WinAsCmd => "Win 映射为 Command（Ctrl 保持 Control）",
+            Self::None => "原样透传（不映射）",
+        }
+    }
+
+    pub fn desc_zh(self) -> &'static str {
+        match self {
+            Self::SwapCtrlCmd => "远控 macOS 时使用 Ctrl+C/V 即可触发 ⌘C/⌘V，更贴合 Windows 习惯",
+            Self::WinAsCmd => "保留 macOS 原生修饰键区分，Win 键对应 ⌘ Command、Ctrl 对应 ⌃ Control",
+            Self::None => "直接发送原始虚拟键码，适合已自配键位映射工具的进阶用户",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedDevice {
@@ -39,6 +71,26 @@ pub struct AppConfig {
     pub default_host_monitor: u32,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    #[serde(default)]
+    pub autostart_enabled: bool,
+    #[serde(default)]
+    pub prevent_sleep: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_invite_detect: bool,
+    #[serde(default = "default_true")]
+    pub allow_remote_assist: bool,
+    #[serde(default)]
+    pub remote_auth_mode: RemoteAuthMode,
+    #[serde(default = "default_true")]
+    pub allow_file_transfer: bool,
+    #[serde(default = "default_true")]
+    pub enable_remote_hotkeys: bool,
+    #[serde(default = "default_true")]
+    pub pass_system_shortcuts: bool,
+    #[serde(default)]
+    pub mac_key_mapping: MacKeyMapping,
+    #[serde(default)]
+    pub default_view_only: bool,
     #[serde(default = "default_true")]
     pub dark_mode: bool,
     #[serde(default, alias = "unattended_enabled")]
@@ -85,6 +137,16 @@ impl Default for AppConfig {
             share_audio_default: true,
             default_host_monitor: 0,
             close_to_tray: true,
+            autostart_enabled: false,
+            prevent_sleep: false,
+            clipboard_invite_detect: true,
+            allow_remote_assist: true,
+            remote_auth_mode: RemoteAuthMode::CodeAndManualConfirm,
+            allow_file_transfer: true,
+            enable_remote_hotkeys: true,
+            pass_system_shortcuts: true,
+            mac_key_mapping: MacKeyMapping::SwapCtrlCmd,
+            default_view_only: false,
             dark_mode: true,
             permanent_code_enabled: false,
             permanent_code_auto_accept: true,

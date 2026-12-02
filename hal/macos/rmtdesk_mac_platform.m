@@ -68,6 +68,20 @@ int32_t rmtdesk_launch_msi_installer(const char* msi_path_utf8) {
     return RMTDESK_ERR_PLATFORM;
 }
 
+int32_t rmtdesk_autostart_get(void) {
+    return 0;
+}
+
+int32_t rmtdesk_autostart_set(int32_t enable) {
+    (void)enable;
+    return RMTDESK_OK;
+}
+
+int32_t rmtdesk_set_prevent_sleep(int32_t enable) {
+    (void)enable;
+    return RMTDESK_OK;
+}
+
 RmtdeskTray* rmtdesk_tray_create(
     const uint8_t* icon_rgba,
     uint32_t icon_size,
