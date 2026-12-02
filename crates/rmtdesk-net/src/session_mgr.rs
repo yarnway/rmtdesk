@@ -406,7 +406,7 @@ pub async fn run_host_session(
             approved: true,
             allow_control: config.auto_accept_allow_control,
             allow_audio: config.auto_accept_allow_audio,
-            monitor_index: 0,
+            monitor_index: ALL_MONITORS_INDEX,
         }
     } else {
         let (d_tx, d_rx) = oneshot::channel();

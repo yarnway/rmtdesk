@@ -10,6 +10,11 @@
 
 ---
 
+## v0.15.0 更新
+
+- **默认共享全部屏幕 + 顶部多显示器多页面标签栏**：移除「本机设备」下方冗余的共享屏幕选择框，多显示器主机在自动接通与手动确认场景下均**默认共享全部屏幕**（单屏设备自动回落主屏）；远控会话中存在多块显示器时，窗口顶部自动展现专属浏览器式**多页面标签栏**（`全部屏幕` / `显示器 1 (主)` / `显示器 2` + 分辨率与热插拔刷新），不遮挡远端标题栏，一键丝滑切换。
+- **首页下方新增「最近连接过的设备」快捷连接区**：在远程控制主页面下方新增自适应 1~3 列设备卡片网格，支持星标置顶实时重排、「填入」自动定位至验证码框以及「快捷连接」一键发起会话，显著提升高频远控易用性。
+
 ## v0.14.0 更新
 
 - **导航与设置重构**：将「设置」入口固定至左侧导航栏左下角（窄屏置顶右上角），将「关于」完整整合至「设置 → 关于」子页签，支持新版本红点提示联动。
@@ -83,14 +88,14 @@ cd rmtdesk
 .\dist\rmtdesk-client.exe --self-test-benchmark | Out-String
 
 # 4. 在干净环境验证 Windows MSI 安装、覆盖升级、设备 ID 保留、防降级和卸载
-.\scripts\test-installer.ps1 -PreviousMsi <old.msi> -CurrentMsi .\dist\RMTDesk-0.14.0-x64.msi
+.\scripts\test-installer.ps1 -PreviousMsi <old.msi> -CurrentMsi .\dist\RMTDesk-0.15.0-x64.msi
 
 # 5. 构建 Windows 7 SP1 兼容包
 rustup toolchain install nightly --profile minimal --component rust-src
 .\scripts\build-native.ps1 -Windows7
 ```
 
-兼容包位于 `dist/RMTDesk-0.14.0-win7-x64.msi`，以 Rust 的 `x86_64-win7-windows-msvc` 目标构建。Windows 7 SP1 需要可用的 OpenGL 显示驱动和 Media Foundation（N/KN 版本需安装 Media Feature Pack）。在线检查更新还需要系统支持 TLS 1.2 和当前根证书。Windows 7 SP1 真机验证待完成。
+兼容包位于 `dist/RMTDesk-0.15.0-win7-x64.msi`，以 Rust 的 `x86_64-win7-windows-msvc` 目标构建。Windows 7 SP1 需要可用的 OpenGL 显示驱动和 Media Foundation（N/KN 版本需安装 Media Feature Pack）。在线检查更新还需要系统支持 TLS 1.2 和当前根证书。Windows 7 SP1 真机验证待完成。
 
 ### 使用方式
 

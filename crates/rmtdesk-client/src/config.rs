@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rmtdesk_ffi::platform::{local_appdata_dir, secret_protect, secret_unprotect};
 use rmtdesk_proto::identity::{DeviceId, DeviceIdentity};
 use rmtdesk_proto::invite::{CodeVerificationKind, ConnectAuthMode};
-use rmtdesk_proto::session::QualityPreset;
+use rmtdesk_proto::session::{QualityPreset, ALL_MONITORS_INDEX};
 use rmtdesk_proto::signaling::{OsKind, TransportPreference, DEFAULT_SERVER_PORT};
 use serde::{Deserialize, Serialize};
 
@@ -70,7 +70,7 @@ pub struct AppConfig {
     pub auto_clipboard: bool,
     #[serde(default = "default_true")]
     pub share_audio_default: bool,
-    #[serde(default)]
+    #[serde(default = "default_all_monitors")]
     pub default_host_monitor: u32,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
@@ -118,6 +118,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_all_monitors() -> u32 {
+    ALL_MONITORS_INDEX
+}
+
 fn default_port() -> u16 {
     DEFAULT_SERVER_PORT
 }
@@ -142,7 +146,7 @@ impl Default for AppConfig {
             cross_os_shortcut_swap: true,
             auto_clipboard: true,
             share_audio_default: true,
-            default_host_monitor: 0,
+            default_host_monitor: ALL_MONITORS_INDEX,
             close_to_tray: true,
             autostart_enabled: false,
             prevent_sleep: false,

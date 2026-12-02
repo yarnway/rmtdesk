@@ -13,8 +13,8 @@ use tokio::sync::{mpsc, watch, Mutex};
 
 use rmtdesk_ffi::platform::{
     autostart_is_enabled, clipboard_get_text, clipboard_sequence, clipboard_set_text,
-    enum_monitors, launch_msi_installer, open_folder, open_url, pick_file_to_send,
-    pick_receive_folder, set_autostart, set_prevent_sleep, window_post_close, window_set_visible,
+    launch_msi_installer, open_folder, open_url, pick_file_to_send, pick_receive_folder,
+    set_autostart, set_prevent_sleep, window_post_close, window_set_visible,
 };
 use rmtdesk_ffi::tray::{SystemTray, TrayEvent};
 use rmtdesk_net::file_transfer::{default_receive_dir, FileTransferProgress, TransferStatus};
@@ -147,8 +147,7 @@ pub struct RmtDeskApp {
     latest_transfer: Option<FileTransferProgress>,
     transfer_dismissed_id: u64,
 
-    // Multi-monitor & Online Updater state
-    local_monitors: Vec<MonitorInfo>,
+    // Online Updater state
     update_state: Arc<StdMutex<UpdateState>>,
 
     // UI Form state
@@ -287,7 +286,6 @@ impl RmtDeskApp {
         let mut input_tracker = ViewerInputTracker::default();
         input_tracker.mac_key_mapping = config.mac_key_mapping;
         input_tracker.pass_system_shortcuts = config.pass_system_shortcuts;
-        let local_monitors = enum_monitors();
         let default_view_only = config.default_view_only;
 
         Self {
@@ -340,7 +338,6 @@ impl RmtDeskApp {
             audio_volume: 1.0,
             latest_transfer: None,
             transfer_dismissed_id: 0,
-            local_monitors,
             update_state: Arc::new(StdMutex::new(UpdateState::Idle)),
             nav_tab: NavTab::Remote,
             settings_tab: SettingsTab::General,
@@ -414,15 +411,6 @@ impl RmtDeskApp {
                     self.detected_clip_invite = Some((pid, pcode));
                 }
             }
-        }
-    }
-
-    fn refresh_local_monitors(&mut self) {
-        self.local_monitors = enum_monitors();
-        if self.config.default_host_monitor != ALL_MONITORS_INDEX
-            && (self.config.default_host_monitor as usize) >= self.local_monitors.len()
-        {
-            self.config.default_host_monitor = 0;
         }
     }
 
@@ -676,15 +664,11 @@ impl RmtDeskApp {
             host_events.push(ev);
         }
         let share_audio_def = self.config.share_audio_default;
-        let def_monitor = self.config.default_host_monitor;
         for ev in host_events {
             match ev {
                 HostEvent::IncomingConsent(req) => {
-                    let initial_mon = if def_monitor == ALL_MONITORS_INDEX && req.monitors.len() > 1
-                    {
+                    let initial_mon = if req.monitors.len() > 1 {
                         ALL_MONITORS_INDEX
-                    } else if (def_monitor as usize) < req.monitors.len() {
-                        def_monitor
                     } else {
                         0
                     };
@@ -1050,6 +1034,12 @@ impl RmtDeskApp {
             cmd_queue.push(ViewerCmd::SendFile(p));
         }
 
+        if let Some(ViewerPhase::Streaming(ref stats)) = phase {
+            if stats.monitors.len() > 1 {
+                self.render_viewer_monitor_tabs(ctx, stats, &mut cmd_queue);
+            }
+        }
+
         egui::CentralPanel::default()
             .frame(Frame::none().fill(Color32::from_rgb(8, 10, 15)))
             .show(ctx, |ui| {
@@ -1324,6 +1314,148 @@ impl RmtDeskApp {
         }
     }
 
+    fn render_viewer_monitor_tabs(
+        &mut self,
+        ctx: &egui::Context,
+        stats: &ViewerStats,
+        cmd_queue: &mut Vec<ViewerCmd>,
+    ) {
+        let dp = Palette::for_mode(true);
+        egui::TopBottomPanel::top("viewer_monitor_tabs")
+            .exact_height(38.0)
+            .frame(
+                Frame::none()
+                    .fill(Color32::from_rgb(13, 18, 28))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 41, 60)))
+                    .inner_margin(Margin {
+                        left: 12.0,
+                        right: 12.0,
+                        top: 5.0,
+                        bottom: 0.0,
+                    }),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    let paint_page_tab = |ui: &mut egui::Ui,
+                                          icon: Icon,
+                                          title: &str,
+                                          sub: Option<&str>,
+                                          active: bool|
+                     -> egui::Response {
+                        let title_galley = ui.painter().layout_no_wrap(
+                            title.to_string(),
+                            egui::FontId::proportional(12.5),
+                            if active { Color32::WHITE } else { dp.text_secondary },
+                        );
+                        let sub_galley = sub.map(|s| {
+                            ui.painter().layout_no_wrap(
+                                s.to_string(),
+                                egui::FontId::monospace(10.5),
+                                if active { dp.accent_text } else { dp.text_muted },
+                            )
+                        });
+                        let sub_w = sub_galley.as_ref().map(|g| g.size().x + 6.0).unwrap_or(0.0);
+                        let w = (12.0 + 13.0 + 6.0 + title_galley.size().x + sub_w + 12.0).max(86.0);
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+                        let fill = if active {
+                            Color32::from_rgb(24, 34, 54)
+                        } else if resp.hovered() {
+                            Color32::from_rgba_unmultiplied(37, 52, 82, 130)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let tab_rounding = Rounding {
+                            nw: 8.0,
+                            ne: 8.0,
+                            sw: 0.0,
+                            se: 0.0,
+                        };
+                        ui.painter().rect_filled(rect, tab_rounding, fill);
+                        if active {
+                            ui.painter().rect_stroke(
+                                rect,
+                                tab_rounding,
+                                Stroke::new(1.0_f32, Color32::from_rgb(46, 62, 94)),
+                            );
+                            let bar = egui::Rect::from_min_max(
+                                egui::pos2(rect.left() + 8.0, rect.bottom() - 2.5),
+                                egui::pos2(rect.right() - 8.0, rect.bottom()),
+                            );
+                            ui.painter()
+                                .rect_filled(bar, Rounding::same(1.5), dp.accent);
+                        }
+                        let icon_rect = egui::Rect::from_center_size(
+                            egui::pos2(rect.left() + 18.5, rect.center().y),
+                            Vec2::splat(13.0),
+                        );
+                        paint_icon(
+                            ui.painter(),
+                            icon_rect,
+                            icon,
+                            if active { dp.accent_text } else { dp.text_muted },
+                        );
+                        let text_x = rect.left() + 30.0;
+                        let title_y = rect.center().y - title_galley.size().y * 0.5;
+                        let title_w = title_galley.size().x;
+                        ui.painter()
+                            .galley(egui::pos2(text_x, title_y), title_galley, Color32::WHITE);
+                        if let Some(sg) = sub_galley {
+                            let sy = rect.center().y - sg.size().y * 0.5 + 0.5;
+                            ui.painter().galley(
+                                egui::pos2(text_x + title_w + 6.0, sy),
+                                sg,
+                                dp.text_muted,
+                            );
+                        }
+                        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    };
+
+                    // Tab 0: All Displays (Panoramic)
+                    let all_active = stats.active_monitor == ALL_MONITORS_INDEX;
+                    if paint_page_tab(ui, Icon::Devices, "全部屏幕", None, all_active).clicked()
+                        && !all_active
+                    {
+                        cmd_queue.push(ViewerCmd::SwitchMonitor(ALL_MONITORS_INDEX));
+                    }
+
+                    // Individual Display Pages
+                    let show_res = ctx.screen_rect().width() >= 760.0;
+                    for m in &stats.monitors {
+                        let active = stats.active_monitor == m.index;
+                        let lbl = if m.is_primary {
+                            format!("显示器 {} (主)", m.index + 1)
+                        } else {
+                            format!("显示器 {}", m.index + 1)
+                        };
+                        let res_str = format!("{}×{}", m.width, m.height);
+                        let resp = paint_page_tab(
+                            ui,
+                            Icon::Monitor,
+                            &lbl,
+                            show_res.then_some(res_str.as_str()),
+                            active,
+                        )
+                        .on_hover_text(format!("{} · {}", m.name, res_str));
+                        if resp.clicked() && !active {
+                            cmd_queue.push(ViewerCmd::SwitchMonitor(m.index));
+                        }
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_pill_button(ui, dp, Icon::Refresh, "刷新屏幕", false)
+                            .on_hover_text("重新检测远端热插拔显示器")
+                            .clicked()
+                        {
+                            cmd_queue.push(ViewerCmd::RefreshMonitors);
+                        }
+                    });
+                });
+            });
+    }
+
     fn render_floating_pill(
         &mut self,
         ctx: &egui::Context,
@@ -1337,9 +1469,10 @@ impl RmtDeskApp {
         let screen_w = ctx.screen_rect().width();
         let compact = screen_w < 700.0;
         let is_watch_only = self.view_only_mode || !stats.allow_control;
+        let pill_top = if mon_count > 1 { 48.0 } else { 10.0 };
 
         egui::Area::new(egui::Id::new("uu_floating_pill"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 10.0))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, pill_top))
             .show(ctx, |ui| {
                 Frame::none()
                     .fill(Color32::from_rgba_unmultiplied(15, 20, 30, 240))
@@ -1486,35 +1619,6 @@ impl RmtDeskApp {
                             }
                         });
 
-                        if mon_count > 1 {
-                            ui.add_space(5.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-                                for m in &stats.monitors {
-                                    let active = stats.active_monitor == m.index;
-                                    let lbl = if m.is_primary {
-                                        format!("屏 {} (主)", m.index + 1)
-                                    } else {
-                                        format!("屏 {}", m.index + 1)
-                                    };
-                                    if icon_pill_button(ui, dp, Icon::Monitor, &lbl, active)
-                                        .on_hover_text(format!("{}×{}", m.width, m.height))
-                                        .clicked()
-                                        && !active
-                                    {
-                                        cmd_queue.push(ViewerCmd::SwitchMonitor(m.index));
-                                    }
-                                }
-                                let all_active = stats.active_monitor == ALL_MONITORS_INDEX;
-                                if icon_pill_button(ui, dp, Icon::Devices, "全部屏幕", all_active)
-                                    .clicked()
-                                    && !all_active
-                                {
-                                    cmd_queue.push(ViewerCmd::SwitchMonitor(ALL_MONITORS_INDEX));
-                                }
-                            });
-                        }
-
                         if self.pill_expanded {
                             ui.add_space(6.0);
                             hairline_divider(ui, Color32::from_rgba_unmultiplied(148, 168, 204, 38));
@@ -1655,7 +1759,8 @@ impl RmtDeskApp {
         cmd_queue: &mut Vec<ViewerCmd>,
     ) {
         let mut close_popover = false;
-        let offset_y = if self.pill_expanded { 148.0 } else { 54.0 };
+        let base_y = if stats.monitors.len() > 1 { 38.0 } else { 0.0 };
+        let offset_y = base_y + if self.pill_expanded { 148.0 } else { 54.0 };
         let pop_w = (ctx.screen_rect().width() - 36.0).clamp(280.0, 360.0);
 
         egui::Area::new(egui::Id::new("monitor_topology_popover"))
@@ -2259,6 +2364,228 @@ impl RmtDeskApp {
             ui.add_space(14.0);
             self.render_host_identity_card(ui, p);
         }
+
+        // 4. Bottom Quick-Connect Strip for Previously Connected Devices
+        ui.add_space(14.0);
+        self.render_recent_quick_connect_card(ctx, ui, p);
+    }
+
+    fn select_recent_device(&mut self, dev: &SavedDevice) {
+        let parsed = DeviceId::parse_flexible(&dev.device_id).ok();
+        let compact = parsed
+            .map(DeviceId::to_compact)
+            .unwrap_or_else(|| dev.device_id.clone());
+        if self.last_target_id_compact.as_deref() != Some(compact.as_str()) {
+            self.code_input.clear();
+            self.last_target_id_compact = Some(compact);
+        }
+        self.target_id_input = parsed
+            .map(DeviceId::to_grouped)
+            .unwrap_or_else(|| dev.device_id.clone());
+        self.connect_error = None;
+    }
+
+    fn render_recent_quick_connect_card(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        p: Palette,
+    ) {
+        let total = self.config.recent_devices.len();
+        let mut pin_toggle_idx: Option<usize> = None;
+        let mut fill_dev: Option<SavedDevice> = None;
+        let mut quick_connect_dev: Option<SavedDevice> = None;
+
+        surface_card(p).show(ui, |ui| {
+            ui.set_width((ui.available_width()).max(120.0));
+            ui.horizontal(|ui| {
+                card_header(
+                    ui,
+                    p,
+                    Icon::Devices,
+                    "最近连接过的设备",
+                    Some("快速填入设备 ID 或一键发起重连，星标可置顶常用主机"),
+                );
+                if total > 0 {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_pill_button(
+                            ui,
+                            p,
+                            Icon::Devices,
+                            &format!("管理全部 ({total})"),
+                            false,
+                        )
+                        .clicked()
+                        {
+                            self.nav_tab = NavTab::Devices;
+                        }
+                    });
+                }
+            });
+            ui.add_space(12.0);
+
+            if self.config.recent_devices.is_empty() {
+                inset_plate(p).show(ui, |ui| {
+                    ui.set_width((ui.available_width()).max(120.0));
+                    ui.horizontal_wrapped(|ui| {
+                        draw_icon(ui, Icon::Devices, 15.0, p.text_muted);
+                        ui.label(
+                            RichText::new(
+                                "暂无连接记录，成功连接过任意远程设备后将自动显示于此，方便下次快捷连接",
+                            )
+                            .size(12.5)
+                            .color(p.text_muted),
+                        );
+                    });
+                });
+            } else {
+                let shown: Vec<(usize, SavedDevice)> = self
+                    .config
+                    .recent_devices
+                    .iter()
+                    .take(6)
+                    .cloned()
+                    .enumerate()
+                    .collect();
+                let avail_w = ui.available_width();
+                let cols = if avail_w >= 840.0 {
+                    3
+                } else if avail_w >= 520.0 {
+                    2
+                } else {
+                    1
+                };
+                let selected_compact = DeviceId::parse_flexible(&self.target_id_input)
+                    .ok()
+                    .map(DeviceId::to_compact);
+
+                for row in shown.chunks(cols) {
+                    ui.columns(cols, |col_uis| {
+                        for (col_i, (dev_idx, dev)) in row.iter().enumerate() {
+                            let cui = &mut col_uis[col_i];
+                            let parsed = DeviceId::parse_flexible(&dev.device_id).ok();
+                            let compact = parsed
+                                .map(DeviceId::to_compact)
+                                .unwrap_or_else(|| dev.device_id.clone());
+                            let grouped = parsed
+                                .map(DeviceId::to_grouped)
+                                .unwrap_or_else(|| dev.device_id.clone());
+                            let is_selected =
+                                selected_compact.as_deref() == Some(compact.as_str());
+                            let title = if dev.alias.trim().is_empty() {
+                                grouped.clone()
+                            } else {
+                                truncate_str(dev.alias.trim(), 16)
+                            };
+
+                            let mut plate = inset_plate(p).inner_margin(Margin::symmetric(12.0, 10.0));
+                            if is_selected {
+                                plate = plate.stroke(Stroke::new(1.2_f32, p.accent));
+                            }
+                            plate.show(cui, |ui| {
+                                ui.set_width((ui.available_width()).max(120.0));
+                                ui.horizontal(|ui| {
+                                    draw_icon(
+                                        ui,
+                                        Icon::Monitor,
+                                        15.0,
+                                        if is_selected { p.accent } else { p.accent_text },
+                                    );
+                                    ui.label(
+                                        RichText::new(&title)
+                                            .size(13.5)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let pin_txt = if dev.pinned { "★" } else { "☆" };
+                                        let pin_btn = egui::Button::new(
+                                            RichText::new(pin_txt).size(12.5).color(if dev.pinned {
+                                                p.warning
+                                            } else {
+                                                p.text_muted
+                                            }),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE)
+                                        .min_size(Vec2::new(24.0, 22.0));
+                                        if ui
+                                            .add(pin_btn)
+                                            .on_hover_text(if dev.pinned {
+                                                "取消置顶"
+                                            } else {
+                                                "置顶设备"
+                                            })
+                                            .clicked()
+                                        {
+                                            pin_toggle_idx = Some(*dev_idx);
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&grouped)
+                                            .monospace()
+                                            .size(12.5)
+                                            .color(p.text_secondary),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        status_pill(
+                                            ui,
+                                            p.accent,
+                                            dev.os.label(),
+                                            p.track_bg,
+                                            p.text_muted,
+                                        );
+                                    });
+                                });
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if icon_pill_button(ui, p, Icon::Edit, "填入", is_selected)
+                                        .on_hover_text("填入设备 ID 并定位到验证码框")
+                                        .clicked()
+                                    {
+                                        fill_dev = Some(dev.clone());
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if icon_pill_button(
+                                            ui,
+                                            p,
+                                            Icon::ArrowRight,
+                                            "快捷连接",
+                                            true,
+                                        )
+                                        .on_hover_text("立即使用当前配置发起连接")
+                                        .clicked()
+                                        {
+                                            quick_connect_dev = Some(dev.clone());
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+            }
+        });
+
+        if let Some(idx) = pin_toggle_idx {
+            if let Some(dev) = self.config.recent_devices.get_mut(idx) {
+                dev.pinned = !dev.pinned;
+                self.config.sort_recent_devices();
+                self.config.save(&self.data_dir);
+            }
+        }
+        if let Some(dev) = fill_dev {
+            self.select_recent_device(&dev);
+            self.focus_code_input = true;
+        }
+        if let Some(dev) = quick_connect_dev {
+            self.select_recent_device(&dev);
+            self.initiate_connection(ctx);
+        }
     }
 
     fn render_host_identity_card(&mut self, ui: &mut egui::Ui, p: Palette) {
@@ -2450,63 +2777,6 @@ impl RmtDeskApp {
                     });
                 }
             }
-
-            ui.add_space(14.0);
-            hairline_divider(ui, p.hairline);
-            ui.add_space(12.0);
-
-            ui.horizontal(|ui| {
-                draw_icon(ui, Icon::Monitor, 14.0, p.text_muted);
-                ui.label(
-                    RichText::new(format!("共享屏幕 ({})", self.local_monitors.len()))
-                        .size(12.5)
-                        .color(p.text_muted),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon_pill_button(ui, p, Icon::Refresh, "", false)
-                        .on_hover_text("刷新显示器列表")
-                        .clicked()
-                    {
-                        self.refresh_local_monitors();
-                    }
-                    let combo_w = (ui.available_width() - 8.0).clamp(110.0, 210.0);
-                    let default_mon_label = format_monitor_long_label(
-                        self.config.default_host_monitor,
-                        &self.local_monitors,
-                    );
-                    let mut sel_def_mon = self.config.default_host_monitor;
-                    egui::ComboBox::from_id_salt("host_default_mon_combo")
-                        .width(combo_w)
-                        .selected_text(default_mon_label)
-                        .show_ui(ui, |ui| {
-                            for m in &self.local_monitors {
-                                if ui
-                                    .selectable_value(
-                                        &mut sel_def_mon,
-                                        m.index,
-                                        format_monitor_long_label(m.index, &self.local_monitors),
-                                    )
-                                    .clicked()
-                                {
-                                    self.config.default_host_monitor = sel_def_mon;
-                                    self.config.save(&self.data_dir);
-                                }
-                            }
-                            if self.local_monitors.len() > 1
-                                && ui
-                                    .selectable_value(
-                                        &mut sel_def_mon,
-                                        ALL_MONITORS_INDEX,
-                                        "全部屏幕（全景联合）",
-                                    )
-                                    .clicked()
-                            {
-                                self.config.default_host_monitor = ALL_MONITORS_INDEX;
-                                self.config.save(&self.data_dir);
-                            }
-                        });
-                });
-            });
         });
     }
 
@@ -2527,33 +2797,6 @@ impl RmtDeskApp {
                 });
             });
             ui.add_space(14.0);
-
-            if !self.config.recent_devices.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    let mut picked_id: Option<String> = None;
-                    for dev in self.config.recent_devices.iter().take(4) {
-                        let chip_txt = if dev.alias.is_empty() {
-                            DeviceId::parse_flexible(&dev.device_id)
-                                .map(DeviceId::to_grouped)
-                                .unwrap_or_else(|_| dev.device_id.clone())
-                        } else {
-                            truncate_str(&dev.alias, 12)
-                        };
-                        if icon_pill_button(ui, p, Icon::Monitor, &chip_txt, false).clicked() {
-                            picked_id = Some(
-                                DeviceId::parse_flexible(&dev.device_id)
-                                    .map(DeviceId::to_grouped)
-                                    .unwrap_or_else(|_| dev.device_id.clone()),
-                            );
-                        }
-                    }
-                    if let Some(id_str) = picked_id {
-                        self.target_id_input = id_str;
-                    }
-                });
-                ui.add_space(12.0);
-            }
 
             ui.horizontal(|ui| {
                 draw_icon(ui, Icon::Devices, 13.0, p.text_muted);

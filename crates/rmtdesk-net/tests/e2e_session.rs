@@ -571,7 +571,7 @@ async fn e2e_multi_monitor_switch_all_displays_and_refresh() {
         false,
     );
 
-    // 1. Starts on Monitor 0 (1920x1080) and sees 2 monitors
+    // 1. Multi-monitor host defaults to Panoramic All-Displays (3200x1080 -> fitted 1920x648)
     let st0 = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             if let ViewerPhase::Streaming(st) = viewer.phase_rx.borrow().clone() {
@@ -583,9 +583,27 @@ async fn e2e_multi_monitor_switch_all_displays_and_refresh() {
     .await
     .expect("viewer streaming");
     assert_eq!(st0.monitors.len(), 2);
-    assert_eq!(st0.active_monitor, 0);
+    assert_eq!(
+        st0.active_monitor,
+        rmtdesk_proto::session::ALL_MONITORS_INDEX
+    );
 
-    // Wait for initial 1920x1080 frame
+    // Wait for initial panoramic frame (1920x648)
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(f) = viewer.frame_rx.borrow().clone() {
+                if f.width == 1920 && f.height < 720 {
+                    return;
+                }
+            }
+            viewer.frame_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("initial panoramic all-displays frame");
+
+    // 2. Switch to Monitor 0 (1920x1080)
+    viewer.cmd_tx.send(ViewerCmd::SwitchMonitor(0)).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(f) = viewer.frame_rx.borrow().clone() {
@@ -597,9 +615,9 @@ async fn e2e_multi_monitor_switch_all_displays_and_refresh() {
         }
     })
     .await
-    .expect("initial monitor 0 frame");
+    .expect("switched monitor 0 frame (1920x1080)");
 
-    // 2. Switch to Monitor 1 (1280x720)
+    // 3. Switch to Monitor 1 (1280x720)
     viewer.cmd_tx.send(ViewerCmd::SwitchMonitor(1)).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -614,7 +632,7 @@ async fn e2e_multi_monitor_switch_all_displays_and_refresh() {
     .await
     .expect("switched monitor 1 frame (1280x720)");
 
-    // 3. Switch to Panoramic All-Displays (3200x1080 -> fitted under 1920x1080 = 1920x648)
+    // 4. Switch back to Panoramic All-Displays (3200x1080 -> fitted under 1920x1080 = 1920x648)
     viewer
         .cmd_tx
         .send(ViewerCmd::SwitchMonitor(rmtdesk_proto::session::ALL_MONITORS_INDEX))
@@ -633,7 +651,7 @@ async fn e2e_multi_monitor_switch_all_displays_and_refresh() {
     .await
     .expect("panoramic all-displays frame");
 
-    // 4. RefreshMonitors keeps panoramic state & returns both displays
+    // 5. RefreshMonitors keeps panoramic state & returns both displays
     viewer.cmd_tx.send(ViewerCmd::RefreshMonitors).await.unwrap();
     tokio::time::sleep(Duration::from_millis(120)).await;
     if let ViewerPhase::Streaming(st) = viewer.phase_rx.borrow().clone() {
