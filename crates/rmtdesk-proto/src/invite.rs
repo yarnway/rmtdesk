@@ -27,53 +27,95 @@ pub enum InviteError {
     WrongCode,
 }
 
-/// Security policy controlling how remote peers authenticate to this device.
+/// Primary connection authentication mode selectable in Security settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum RemoteAuthMode {
-    /// Requires a valid temporary or custom code AND interactive local manual approval.
+pub enum ConnectAuthMode {
+    /// Default: connect directly upon valid verification code without extra manual popup.
     #[default]
-    CodeAndManualConfirm,
-    /// Allows connection requests without a pre-shared code, ALWAYS requiring manual approval.
+    #[serde(alias = "TemporaryCode", alias = "CustomCode")]
+    CodeOnly,
+    /// No code required; always pops up manual confirmation dialog on this device.
     ManualConfirmOnly,
-    /// Only accepts the rolling 8-digit temporary code (single-use).
-    TemporaryCode,
-    /// Only accepts the user-defined permanent custom code (supports unattended auto-accept).
-    CustomCode,
+    /// Requires valid verification code AND manual confirmation on this device.
+    CodeAndManualConfirm,
 }
 
-impl RemoteAuthMode {
-    pub const ALL: [Self; 4] = [
-        Self::CodeAndManualConfirm,
+impl ConnectAuthMode {
+    pub const ALL: [Self; 3] = [
+        Self::CodeOnly,
         Self::ManualConfirmOnly,
-        Self::TemporaryCode,
-        Self::CustomCode,
+        Self::CodeAndManualConfirm,
     ];
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::CodeAndManualConfirm => "验证码 + 本机手动确认",
-            Self::ManualConfirmOnly => "仅本机手动确认",
-            Self::TemporaryCode => "仅临时验证码",
-            Self::CustomCode => "自定义永久验证码",
+            Self::CodeOnly => "验证码连接",
+            Self::ManualConfirmOnly => "本机手动确认",
+            Self::CodeAndManualConfirm => "验证码+本机确认",
         }
     }
 
     pub fn desc_zh(self) -> &'static str {
         match self {
+            Self::CodeOnly => "对方输入有效验证码即可直接连接本设备",
+            Self::ManualConfirmOnly => "对方输入设备 ID 发起请求后，由本机弹窗手动同意",
             Self::CodeAndManualConfirm => "验证有效验证码后，仍需在本机弹窗手动点击同意",
-            Self::ManualConfirmOnly => "对方输入设备 ID 即可发起请求，需本机弹窗手动同意",
-            Self::TemporaryCode => "仅允许使用 8 位动态临时验证码，单次连接后自动刷新",
-            Self::CustomCode => "仅允许使用自定义固定验证码，可配合免确认实现无人值守",
         }
+    }
+
+    pub fn uses_code(self) -> bool {
+        matches!(self, Self::CodeOnly | Self::CodeAndManualConfirm)
+    }
+}
+
+/// Which verification code types are accepted when `ConnectAuthMode::uses_code()` is true.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CodeVerificationKind {
+    /// Only accept the rolling 8-digit temporary code.
+    TemporaryOnly,
+    /// Only accept the user-defined permanent custom code.
+    CustomOnly,
+    /// Default: accept both temporary code and custom permanent code.
+    #[default]
+    Both,
+}
+
+impl CodeVerificationKind {
+    pub const ALL: [Self; 3] = [Self::Both, Self::TemporaryOnly, Self::CustomOnly];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::TemporaryOnly => "仅使用临时验证码",
+            Self::CustomOnly => "仅使用自定义验证码",
+            Self::Both => "同时使用两种验证码",
+        }
+    }
+
+    pub fn allows_temporary(self) -> bool {
+        matches!(self, Self::TemporaryOnly | Self::Both)
+    }
+
+    pub fn allows_custom(self) -> bool {
+        matches!(self, Self::CustomOnly | Self::Both)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthGrantKind {
-    OneTimeCode,
+    OneTimeCode { auto_accept: bool },
     ManualConfirmOnly,
     PermanentCode { auto_accept: bool },
     ReconnectToken,
+}
+
+impl AuthGrantKind {
+    pub fn should_auto_accept(self) -> bool {
+        match self {
+            Self::OneTimeCode { auto_accept } | Self::PermanentCode { auto_accept } => auto_accept,
+            Self::ManualConfirmOnly => false,
+            Self::ReconnectToken => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -155,13 +197,13 @@ pub fn parse_invite_text(text: &str) -> Option<(DeviceId, String)> {
     Some((id, code.to_string()))
 }
 
-/// Host-side authenticator enforcing remote assist toggle, 4 auth modes, and shared rate limiting.
+/// Host-side authenticator enforcing remote assist toggle, connection auth mode, code kind, and rate limiting.
 pub struct InviteManager {
     allow_remote_assist: bool,
-    auth_mode: RemoteAuthMode,
+    auth_mode: ConnectAuthMode,
+    code_kind: CodeVerificationKind,
     active: Option<Invitation>,
     permanent_code: Option<String>,
-    permanent_auto_accept: bool,
     reconnect_token: Option<StoredReconnectToken>,
     failures: Vec<Instant>,
 }
@@ -170,10 +212,10 @@ impl Default for InviteManager {
     fn default() -> Self {
         Self {
             allow_remote_assist: true,
-            auth_mode: RemoteAuthMode::CodeAndManualConfirm,
+            auth_mode: ConnectAuthMode::CodeOnly,
+            code_kind: CodeVerificationKind::Both,
             active: None,
             permanent_code: None,
-            permanent_auto_accept: false,
             reconnect_token: None,
             failures: Vec::new(),
         }
@@ -193,12 +235,17 @@ impl InviteManager {
         self.allow_remote_assist
     }
 
-    pub fn set_auth_mode(&mut self, mode: RemoteAuthMode) {
+    pub fn set_auth_policy(&mut self, mode: ConnectAuthMode, code_kind: CodeVerificationKind) {
         self.auth_mode = mode;
+        self.code_kind = code_kind;
     }
 
-    pub fn auth_mode(&self) -> RemoteAuthMode {
+    pub fn auth_mode(&self) -> ConnectAuthMode {
         self.auth_mode
+    }
+
+    pub fn code_kind(&self) -> CodeVerificationKind {
+        self.code_kind
     }
 
     pub fn generate(&mut self) -> &Invitation {
@@ -257,7 +304,7 @@ impl InviteManager {
     }
 
     /// Sets or clears the user-defined permanent verification code (6..=32 chars).
-    pub fn set_permanent_code(&mut self, code: Option<String>, auto_accept: bool) {
+    pub fn set_permanent_code(&mut self, code: Option<String>) {
         self.permanent_code = code.and_then(|p| {
             let trimmed = p.trim().to_string();
             if (6..=32).contains(&trimmed.len()) {
@@ -266,7 +313,6 @@ impl InviteManager {
                 None
             }
         });
-        self.permanent_auto_accept = self.permanent_code.is_some() && auto_accept;
     }
 
     pub fn permanent_code(&self) -> Option<&str> {
@@ -279,7 +325,7 @@ impl InviteManager {
             .retain(|t| now.saturating_duration_since(*t) < RATE_LIMIT_WINDOW);
     }
 
-    /// Constant-time authentication enforcing `allow_remote_assist` and `auth_mode`.
+    /// Constant-time authentication enforcing `allow_remote_assist`, `auth_mode`, and `code_kind`.
     pub fn verify_and_consume(&mut self, submitted_code: &str) -> Result<AuthGrantKind, InviteError> {
         if !self.allow_remote_assist {
             return Err(InviteError::RemoteAssistDisabled);
@@ -290,21 +336,16 @@ impl InviteManager {
             return Err(InviteError::RateLimited);
         }
 
-        if self.auth_mode == RemoteAuthMode::ManualConfirmOnly {
+        if self.auth_mode == ConnectAuthMode::ManualConfirmOnly {
             return Ok(AuthGrantKind::ManualConfirmOnly);
         }
 
+        let auto_accept = self.auth_mode == ConnectAuthMode::CodeOnly;
         let actual = submitted_code.trim().as_bytes();
         let mut had_expired = false;
 
-        let check_temp = matches!(
-            self.auth_mode,
-            RemoteAuthMode::CodeAndManualConfirm | RemoteAuthMode::TemporaryCode
-        );
-        let check_perm = matches!(
-            self.auth_mode,
-            RemoteAuthMode::CodeAndManualConfirm | RemoteAuthMode::CustomCode
-        );
+        let check_temp = self.code_kind.allows_temporary();
+        let check_perm = self.code_kind.allows_custom();
 
         if check_temp {
             if let Some(inv) = self.active.as_ref() {
@@ -315,7 +356,7 @@ impl InviteManager {
                     let expected = inv.code.as_bytes();
                     if expected.len() == actual.len() && bool::from(expected.ct_eq(actual)) {
                         self.active = None;
-                        return Ok(AuthGrantKind::OneTimeCode);
+                        return Ok(AuthGrantKind::OneTimeCode { auto_accept });
                     }
                 }
             }
@@ -325,8 +366,6 @@ impl InviteManager {
             if let Some(ref pwd) = self.permanent_code {
                 let expected = pwd.as_bytes();
                 if expected.len() == actual.len() && bool::from(expected.ct_eq(actual)) {
-                    let auto_accept = self.auth_mode == RemoteAuthMode::CustomCode
-                        && self.permanent_auto_accept;
                     return Ok(AuthGrantKind::PermanentCode { auto_accept });
                 }
             }

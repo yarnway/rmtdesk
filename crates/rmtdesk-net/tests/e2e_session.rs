@@ -406,8 +406,11 @@ async fn e2e_udp_relay_and_tcp_relay_tiers_and_unattended_password() {
     let invites = Arc::new(Mutex::new(InviteManager::new()));
     {
         let mut mgr = invites.lock().await;
-        mgr.set_auth_mode(rmtdesk_proto::invite::RemoteAuthMode::CustomCode);
-        mgr.set_permanent_code(Some("MyWorkPC#2026".into()), true);
+        mgr.set_auth_policy(
+            rmtdesk_proto::invite::ConnectAuthMode::CodeOnly,
+            rmtdesk_proto::invite::CodeVerificationKind::CustomOnly,
+        );
+        mgr.set_permanent_code(Some("MyWorkPC#2026".into()));
     }
 
     let host_id_c = Arc::clone(&host_id);

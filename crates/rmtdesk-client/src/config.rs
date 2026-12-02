@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use rmtdesk_ffi::platform::{local_appdata_dir, secret_protect, secret_unprotect};
 use rmtdesk_proto::identity::{DeviceId, DeviceIdentity};
-use rmtdesk_proto::invite::RemoteAuthMode;
+use rmtdesk_proto::invite::{CodeVerificationKind, ConnectAuthMode};
 use rmtdesk_proto::session::QualityPreset;
 use rmtdesk_proto::signaling::{OsKind, TransportPreference, DEFAULT_SERVER_PORT};
 
@@ -79,8 +79,10 @@ pub struct AppConfig {
     pub clipboard_invite_detect: bool,
     #[serde(default = "default_true")]
     pub allow_remote_assist: bool,
+    #[serde(default, alias = "remote_auth_mode")]
+    pub connect_auth_mode: ConnectAuthMode,
     #[serde(default)]
-    pub remote_auth_mode: RemoteAuthMode,
+    pub code_verification_kind: CodeVerificationKind,
     #[serde(default = "default_true")]
     pub allow_file_transfer: bool,
     #[serde(default = "default_true")]
@@ -141,7 +143,8 @@ impl Default for AppConfig {
             prevent_sleep: false,
             clipboard_invite_detect: true,
             allow_remote_assist: true,
-            remote_auth_mode: RemoteAuthMode::CodeAndManualConfirm,
+            connect_auth_mode: ConnectAuthMode::CodeOnly,
+            code_verification_kind: CodeVerificationKind::Both,
             allow_file_transfer: true,
             enable_remote_hotkeys: true,
             pass_system_shortcuts: true,
@@ -221,13 +224,12 @@ impl AppConfig {
             .filter(|s| (6..=32).contains(&s.len()))
     }
 
-    pub fn set_permanent_code(&mut self, code: Option<&str>, auto_accept: bool) {
+    pub fn set_permanent_code(&mut self, code: Option<&str>) {
         match code.map(str::trim).filter(|s| (6..=32).contains(&s.len())) {
             Some(pwd) => {
                 if let Ok(blob) = secret_protect(pwd.as_bytes()) {
                     self.permanent_code_blob = Some(blob);
                     self.permanent_code_enabled = true;
-                    self.permanent_code_auto_accept = auto_accept;
                 }
             }
             None => {

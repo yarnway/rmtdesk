@@ -3,7 +3,7 @@ use eframe::egui::{
     Response, RichText, Rounding, Sense, Shadow, Stroke, TextEdit, TextStyle, Ui, Vec2,
 };
 
-/// Unified design tokens for RMTDesk's Obsidian Emerald (dark) & Porcelain Teal (light) themes.
+/// Unified design tokens: Midnight Slate & Cobalt (Dark) / Porcelain Cloud & Sapphire (Light).
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
@@ -13,10 +13,8 @@ pub struct Palette {
     pub card_bg: Color32,
     pub card_border: Color32,
     pub card_elevated: Color32,
-    pub hero_bg: Color32,
-    pub hero_bg_inner: Color32,
-    pub hero_border: Color32,
-    pub hero_muted: Color32,
+    pub plate_bg: Color32,
+    pub plate_border: Color32,
     pub input_bg: Color32,
     pub input_border: Color32,
     pub input_hover: Color32,
@@ -25,9 +23,13 @@ pub struct Palette {
     pub accent_hover: Color32,
     pub accent_soft_bg: Color32,
     pub accent_text: Color32,
+    pub success: Color32,
+    pub success_soft_bg: Color32,
+    pub success_text: Color32,
     pub danger: Color32,
     pub warning: Color32,
-    pub info: Color32,
+    pub warning_soft_bg: Color32,
+    pub warning_text: Color32,
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_muted: Color32,
@@ -42,72 +44,76 @@ impl Palette {
         if dark {
             Self {
                 dark: true,
-                canvas: Color32::from_rgb(9, 14, 22),
-                rail_bg: Color32::from_rgb(13, 20, 31),
-                rail_border: Color32::from_rgb(25, 38, 56),
-                card_bg: Color32::from_rgb(17, 25, 38),
-                card_border: Color32::from_rgb(32, 47, 68),
-                card_elevated: Color32::from_rgb(22, 33, 49),
-                hero_bg: Color32::from_rgb(12, 34, 43),
-                hero_bg_inner: Color32::from_rgb(9, 25, 33),
-                hero_border: Color32::from_rgb(26, 74, 88),
-                hero_muted: Color32::from_rgb(156, 204, 212),
-                input_bg: Color32::from_rgb(10, 16, 26),
-                input_border: Color32::from_rgb(38, 56, 80),
-                input_hover: Color32::from_rgb(56, 84, 118),
-                input_focus: Color32::from_rgb(16, 185, 129),
-                accent: Color32::from_rgb(15, 158, 122),
-                accent_hover: Color32::from_rgb(20, 184, 142),
-                accent_soft_bg: Color32::from_rgba_unmultiplied(16, 185, 129, 28),
-                accent_text: Color32::from_rgb(110, 231, 183),
-                danger: Color32::from_rgb(214, 48, 58),
+                canvas: Color32::from_rgb(11, 14, 20),
+                rail_bg: Color32::from_rgb(16, 20, 29),
+                rail_border: Color32::from_rgb(28, 35, 50),
+                card_bg: Color32::from_rgb(21, 27, 38),
+                card_border: Color32::from_rgb(35, 44, 63),
+                card_elevated: Color32::from_rgb(26, 33, 47),
+                plate_bg: Color32::from_rgb(15, 20, 31),
+                plate_border: Color32::from_rgb(34, 45, 67),
+                input_bg: Color32::from_rgb(13, 17, 26),
+                input_border: Color32::from_rgb(39, 50, 72),
+                input_hover: Color32::from_rgb(60, 78, 112),
+                input_focus: Color32::from_rgb(59, 130, 246),
+                accent: Color32::from_rgb(59, 130, 246),
+                accent_hover: Color32::from_rgb(96, 165, 250),
+                accent_soft_bg: Color32::from_rgba_unmultiplied(59, 130, 246, 34),
+                accent_text: Color32::from_rgb(147, 197, 253),
+                success: Color32::from_rgb(34, 197, 94),
+                success_soft_bg: Color32::from_rgba_unmultiplied(34, 197, 94, 30),
+                success_text: Color32::from_rgb(134, 239, 172),
+                danger: Color32::from_rgb(225, 45, 66),
                 warning: Color32::from_rgb(245, 158, 11),
-                info: Color32::from_rgb(56, 189, 248),
-                text_primary: Color32::from_rgb(241, 245, 249),
-                text_secondary: Color32::from_rgb(196, 210, 226),
-                text_muted: Color32::from_rgb(130, 150, 172),
-                hairline: Color32::from_rgba_unmultiplied(148, 178, 208, 32),
-                track_bg: Color32::from_rgb(12, 19, 30),
-                btn_secondary_bg: Color32::from_rgb(25, 37, 54),
-                btn_secondary_border: Color32::from_rgb(44, 64, 90),
+                warning_soft_bg: Color32::from_rgba_unmultiplied(245, 158, 11, 32),
+                warning_text: Color32::from_rgb(252, 211, 77),
+                text_primary: Color32::from_rgb(243, 245, 249),
+                text_secondary: Color32::from_rgb(176, 188, 208),
+                text_muted: Color32::from_rgb(112, 126, 152),
+                hairline: Color32::from_rgba_unmultiplied(148, 168, 204, 28),
+                track_bg: Color32::from_rgb(14, 18, 28),
+                btn_secondary_bg: Color32::from_rgb(28, 36, 51),
+                btn_secondary_border: Color32::from_rgb(46, 58, 82),
             }
         } else {
             Self {
                 dark: false,
-                canvas: Color32::from_rgb(241, 245, 249),
-                rail_bg: Color32::from_rgb(248, 250, 252),
-                rail_border: Color32::from_rgb(222, 230, 238),
+                canvas: Color32::from_rgb(244, 246, 250),
+                rail_bg: Color32::WHITE,
+                rail_border: Color32::from_rgb(229, 234, 242),
                 card_bg: Color32::WHITE,
-                card_border: Color32::from_rgb(218, 228, 236),
-                card_elevated: Color32::from_rgb(245, 249, 252),
-                hero_bg: Color32::from_rgb(15, 51, 63),
-                hero_bg_inner: Color32::from_rgb(11, 39, 49),
-                hero_border: Color32::from_rgb(28, 86, 102),
-                hero_muted: Color32::from_rgb(176, 218, 224),
-                input_bg: Color32::from_rgb(248, 250, 252),
-                input_border: Color32::from_rgb(203, 213, 225),
-                input_hover: Color32::from_rgb(148, 163, 184),
-                input_focus: Color32::from_rgb(13, 148, 136),
-                accent: Color32::from_rgb(13, 148, 120),
-                accent_hover: Color32::from_rgb(16, 172, 140),
-                accent_soft_bg: Color32::from_rgba_unmultiplied(13, 148, 120, 22),
-                accent_text: Color32::from_rgb(11, 126, 102),
-                danger: Color32::from_rgb(210, 42, 52),
+                card_border: Color32::from_rgb(226, 232, 241),
+                card_elevated: Color32::from_rgb(248, 250, 253),
+                plate_bg: Color32::from_rgb(244, 248, 255),
+                plate_border: Color32::from_rgb(218, 229, 247),
+                input_bg: Color32::from_rgb(248, 250, 253),
+                input_border: Color32::from_rgb(208, 217, 230),
+                input_hover: Color32::from_rgb(152, 168, 192),
+                input_focus: Color32::from_rgb(37, 99, 235),
+                accent: Color32::from_rgb(37, 99, 235),
+                accent_hover: Color32::from_rgb(59, 130, 246),
+                accent_soft_bg: Color32::from_rgba_unmultiplied(37, 99, 235, 22),
+                accent_text: Color32::from_rgb(29, 78, 216),
+                success: Color32::from_rgb(22, 163, 74),
+                success_soft_bg: Color32::from_rgba_unmultiplied(22, 163, 74, 22),
+                success_text: Color32::from_rgb(21, 128, 61),
+                danger: Color32::from_rgb(220, 38, 38),
                 warning: Color32::from_rgb(217, 119, 6),
-                info: Color32::from_rgb(2, 132, 199),
+                warning_soft_bg: Color32::from_rgba_unmultiplied(217, 119, 6, 22),
+                warning_text: Color32::from_rgb(180, 83, 9),
                 text_primary: Color32::from_rgb(15, 23, 42),
-                text_secondary: Color32::from_rgb(51, 65, 85),
-                text_muted: Color32::from_rgb(100, 116, 139),
-                hairline: Color32::from_rgba_unmultiplied(15, 23, 42, 24),
-                track_bg: Color32::from_rgb(232, 238, 244),
-                btn_secondary_bg: Color32::from_rgb(241, 245, 249),
-                btn_secondary_border: Color32::from_rgb(203, 213, 225),
+                text_secondary: Color32::from_rgb(58, 72, 94),
+                text_muted: Color32::from_rgb(106, 120, 144),
+                hairline: Color32::from_rgba_unmultiplied(15, 23, 42, 20),
+                track_bg: Color32::from_rgb(236, 240, 247),
+                btn_secondary_bg: Color32::from_rgb(244, 247, 252),
+                btn_secondary_border: Color32::from_rgb(212, 221, 234),
             }
         }
     }
 }
 
-/// Applies the refined Obsidian Emerald / Porcelain Teal theme + crisp typography & spacing.
+/// Applies the unified Midnight Slate & Cobalt / Porcelain Cloud & Sapphire theme.
 pub fn apply_theme(ctx: &egui::Context, dark: bool) {
     let p = Palette::for_mode(dark);
     let mut style = (*ctx.style()).clone();
@@ -141,13 +147,13 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
         offset: Vec2::new(0.0, 10.0),
         blur: 28.0,
         spread: 0.0,
-        color: Color32::from_black_alpha(if dark { 110 } else { 32 }),
+        color: Color32::from_black_alpha(if dark { 115 } else { 26 }),
     };
     visuals.popup_shadow = Shadow {
         offset: Vec2::new(0.0, 6.0),
         blur: 18.0,
         spread: 0.0,
-        color: Color32::from_black_alpha(if dark { 100 } else { 28 }),
+        color: Color32::from_black_alpha(if dark { 100 } else { 22 }),
     };
 
     visuals.widgets.noninteractive.bg_fill = p.card_bg;
@@ -161,9 +167,9 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_secondary);
 
     visuals.widgets.hovered.bg_fill = if dark {
-        Color32::from_rgb(33, 49, 71)
+        Color32::from_rgb(36, 46, 66)
     } else {
-        Color32::from_rgb(228, 236, 244)
+        Color32::from_rgb(232, 239, 249)
     };
     visuals.widgets.hovered.weak_bg_fill = visuals.widgets.hovered.bg_fill;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.input_hover);
@@ -184,7 +190,7 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
     ctx.set_style(style);
 }
 
-/// Loads crisp system CJK UI fonts paired with geometric monospace digits for Device IDs & stats.
+/// Loads crisp system CJK UI fonts paired with geometric monospace digits for Device IDs & telemetry.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
@@ -238,37 +244,31 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Elevated standard surface card with crisp 1px border & soft shadow.
+/// Unified elevated surface card used harmoniously across all tabs.
 pub fn surface_card(p: Palette) -> Frame {
     Frame::none()
         .fill(p.card_bg)
         .stroke(Stroke::new(1.0_f32, p.card_border))
-        .rounding(Rounding::same(16.0))
+        .rounding(Rounding::same(14.0))
         .inner_margin(Margin::same(22.0))
         .shadow(Shadow {
-            offset: Vec2::new(0.0, 4.0),
+            offset: Vec2::new(0.0, 3.0),
             blur: 14.0,
             spread: 0.0,
-            color: Color32::from_black_alpha(if p.dark { 52 } else { 14 }),
+            color: Color32::from_black_alpha(if p.dark { 46 } else { 12 }),
         })
 }
 
-/// Signature emerald-slate hero card for Local Device identity.
-pub fn hero_card(p: Palette) -> Frame {
+/// Soft recessed plate for key identity / code / summary blocks inside a surface card.
+pub fn inset_plate(p: Palette) -> Frame {
     Frame::none()
-        .fill(p.hero_bg)
-        .stroke(Stroke::new(1.0_f32, p.hero_border))
-        .rounding(Rounding::same(16.0))
-        .inner_margin(Margin::same(22.0))
-        .shadow(Shadow {
-            offset: Vec2::new(0.0, 6.0),
-            blur: 18.0,
-            spread: 0.0,
-            color: Color32::from_black_alpha(if p.dark { 64 } else { 26 }),
-        })
+        .fill(p.plate_bg)
+        .stroke(Stroke::new(1.0_f32, p.plate_border))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(Margin::symmetric(16.0, 14.0))
 }
 
-/// Subtle 1px horizontal divider that never looks harsh.
+/// Subtle 1px horizontal divider.
 pub fn hairline_divider(ui: &mut Ui, color: Color32) {
     let w = ui.available_width().max(1.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
@@ -278,12 +278,12 @@ pub fn hairline_divider(ui: &mut Ui, color: Color32) {
     );
 }
 
-/// High-craft primary action CTA button.
+/// High-craft primary Cobalt / Sapphire CTA button.
 pub fn primary_button(ui: &mut Ui, p: Palette, label: &str, size: Vec2) -> Response {
     ui.add(
         egui::Button::new(
             RichText::new(label)
-                .size(if size.y >= 42.0 { 15.0 } else { 13.5 })
+                .size(if size.y >= 42.0 { 15.0 } else { 13.0 })
                 .strong()
                 .color(Color32::WHITE),
         )
@@ -294,7 +294,7 @@ pub fn primary_button(ui: &mut Ui, p: Palette, label: &str, size: Vec2) -> Respo
     )
 }
 
-/// Refined secondary outlined button.
+/// Clean secondary outlined button.
 pub fn secondary_button(ui: &mut Ui, p: Palette, label: &str, min_height: f32) -> Response {
     ui.add(
         egui::Button::new(RichText::new(label).size(12.5).color(p.text_primary))
@@ -305,25 +305,18 @@ pub fn secondary_button(ui: &mut Ui, p: Palette, label: &str, min_height: f32) -
     )
 }
 
-/// Tinted ghost pill button for dark hero card actions.
-pub fn hero_pill_button(ui: &mut Ui, label: &str) -> Response {
+/// Subtle soft-tinted pill button for inline actions (Copy / Refresh / View / Edit).
+pub fn soft_action_button(ui: &mut Ui, p: Palette, label: &str) -> Response {
     ui.add(
-        egui::Button::new(
-            RichText::new(label)
-                .size(12.0)
-                .color(Color32::from_rgb(214, 245, 238)),
-        )
-        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 18))
-        .stroke(Stroke::new(
-            1.0_f32,
-            Color32::from_rgba_unmultiplied(110, 231, 183, 45),
-        ))
-        .rounding(Rounding::same(8.0))
-        .min_size(Vec2::new(0.0, 28.0)),
+        egui::Button::new(RichText::new(label).size(12.0).color(p.accent_text))
+            .fill(p.accent_soft_bg)
+            .stroke(Stroke::NONE)
+            .rounding(Rounding::same(8.0))
+            .min_size(Vec2::new(0.0, 28.0)),
     )
 }
 
-/// Refined crimson danger action button.
+/// Refined crimson danger button.
 pub fn danger_button(ui: &mut Ui, p: Palette, label: &str, min_height: f32) -> Response {
     ui.add(
         egui::Button::new(RichText::new(label).size(12.5).strong().color(Color32::WHITE))
@@ -334,7 +327,7 @@ pub fn danger_button(ui: &mut Ui, p: Palette, label: &str, min_height: f32) -> R
     )
 }
 
-/// Status pill badge with glowing status dot.
+/// Status pill badge with glowing dot.
 pub fn status_pill(ui: &mut Ui, dot: Color32, text: &str, bg: Color32, fg: Color32) {
     Frame::none()
         .fill(bg)
@@ -349,7 +342,7 @@ pub fn status_pill(ui: &mut Ui, dot: Color32, text: &str, bg: Color32, fg: Color
         });
 }
 
-/// Smooth animated capsule toggle switch (replaces dated square checkboxes).
+/// Smooth animated capsule toggle switch.
 pub fn toggle_switch(ui: &mut Ui, p: Palette, on: &mut bool) -> Response {
     let desired = Vec2::new(38.0, 21.0);
     let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
@@ -361,7 +354,7 @@ pub fn toggle_switch(ui: &mut Ui, p: Palette, on: &mut bool) -> Response {
         let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
         let radius = rect.height() * 0.5;
         let off_fill = if p.dark {
-            Color32::from_rgb(42, 56, 76)
+            Color32::from_rgb(44, 54, 74)
         } else {
             Color32::from_rgb(203, 213, 225)
         };
@@ -375,7 +368,7 @@ pub fn toggle_switch(ui: &mut Ui, p: Palette, on: &mut bool) -> Response {
     response
 }
 
-/// Settings row pairing a crisp label with a right-aligned capsule toggle switch.
+/// Settings row pairing a crisp title/subtitle with a right-aligned capsule toggle switch.
 pub fn toggle_row(
     ui: &mut Ui,
     p: Palette,
@@ -410,7 +403,6 @@ pub struct StyledInput<'a> {
     pub monospace: bool,
     pub font_size: f32,
     pub height: f32,
-    pub on_hero_dark: bool,
 }
 
 /// Renders a polished rounded input field with optional trailing inline button (returns `(edit_resp, action_clicked)`).
@@ -422,37 +414,17 @@ pub fn styled_input_with_action(
 ) -> (Response, bool) {
     let edit_id = ui.make_persistent_id(spec.id);
     let is_focused = ui.memory(|m| m.has_focus(edit_id));
-
-    let (bg, border, text_color, hint_color) = if spec.on_hero_dark {
-        (
-            p.hero_bg_inner,
-            if is_focused {
-                p.input_focus
-            } else {
-                Color32::from_rgb(38, 92, 108)
-            },
-            Color32::WHITE,
-            Color32::from_rgb(122, 168, 178),
-        )
+    let border = if is_focused {
+        p.input_focus
     } else {
-        (
-            p.input_bg,
-            if is_focused {
-                p.input_focus
-            } else {
-                p.input_border
-            },
-            p.text_primary,
-            p.text_muted,
-        )
+        p.input_border
     };
-
     let stroke_width = if is_focused { 1.6_f32 } else { 1.0_f32 };
     let mut action_clicked = false;
     let mut edit_resp: Option<Response> = None;
 
     Frame::none()
-        .fill(bg)
+        .fill(p.input_bg)
         .stroke(Stroke::new(stroke_width, border))
         .rounding(Rounding::same(10.0))
         .inner_margin(Margin::symmetric(12.0, 0.0))
@@ -461,25 +433,20 @@ pub fn styled_input_with_action(
             ui.set_width((ui.available_width()).max(80.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(btn_txt) = trailing_label {
-                    let btn_bg = if spec.on_hero_dark {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 20)
-                    } else if p.dark {
-                        Color32::from_rgb(28, 42, 60)
+                    let btn_bg = if p.dark {
+                        Color32::from_rgb(30, 39, 56)
                     } else {
-                        Color32::from_rgb(230, 238, 245)
-                    };
-                    let btn_fg = if spec.on_hero_dark {
-                        Color32::from_rgb(194, 238, 228)
-                    } else {
-                        p.text_secondary
+                        Color32::from_rgb(233, 240, 250)
                     };
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(btn_txt).size(11.5).color(btn_fg))
-                                .fill(btn_bg)
-                                .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(7.0))
-                                .min_size(Vec2::new(42.0, (spec.height - 12.0).max(22.0))),
+                            egui::Button::new(
+                                RichText::new(btn_txt).size(11.5).color(p.text_secondary),
+                            )
+                            .fill(btn_bg)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(7.0))
+                            .min_size(Vec2::new(42.0, (spec.height - 12.0).max(22.0))),
                         )
                         .clicked()
                     {
@@ -493,8 +460,8 @@ pub fn styled_input_with_action(
                     .id(edit_id)
                     .frame(false)
                     .password(spec.password)
-                    .text_color(text_color)
-                    .hint_text(RichText::new(spec.hint).size(13.0).color(hint_color))
+                    .text_color(p.text_primary)
+                    .hint_text(RichText::new(spec.hint).size(13.0).color(p.text_muted))
                     .desired_width(inner_w)
                     .vertical_align(Align::Center);
                 if spec.monospace {
@@ -511,7 +478,7 @@ pub fn styled_input_with_action(
     (resp, action_clicked)
 }
 
-/// Compact styled input field for settings / inline rename (no trailing button).
+/// Compact styled input field for settings / inline rename.
 pub fn compact_input(
     ui: &mut Ui,
     p: Palette,
@@ -554,29 +521,17 @@ pub fn compact_input(
     out.unwrap_or_else(|| ui.allocate_rect(Rect::NOTHING, Sense::hover()))
 }
 
-/// Pill-style segmented selector track (e.g. Temporary vs Permanent code, Dark vs Light).
+/// Pill-style segmented selector track.
 pub fn segmented_tabs<T: Copy + PartialEq>(
     ui: &mut Ui,
     p: Palette,
     current: &mut T,
     items: &[(T, &str)],
-    on_hero_dark: bool,
 ) -> bool {
     let mut changed = false;
-    let track_fill = if on_hero_dark {
-        p.hero_bg_inner
-    } else {
-        p.track_bg
-    };
-    let track_border = if on_hero_dark {
-        Color32::from_rgb(32, 80, 94)
-    } else {
-        p.card_border
-    };
-
     Frame::none()
-        .fill(track_fill)
-        .stroke(Stroke::new(1.0_f32, track_border))
+        .fill(p.track_bg)
+        .stroke(Stroke::new(1.0_f32, p.card_border))
         .rounding(Rounding::same(9.0))
         .inner_margin(Margin::same(3.0))
         .show(ui, |ui| {
@@ -584,18 +539,8 @@ pub fn segmented_tabs<T: Copy + PartialEq>(
                 ui.spacing_mut().item_spacing.x = 3.0;
                 for &(val, label) in items {
                     let sel = *current == val;
-                    let fill = if sel {
-                        p.accent
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let fg = if sel {
-                        Color32::WHITE
-                    } else if on_hero_dark {
-                        p.hero_muted
-                    } else {
-                        p.text_secondary
-                    };
+                    let fill = if sel { p.accent } else { Color32::TRANSPARENT };
+                    let fg = if sel { Color32::WHITE } else { p.text_secondary };
                     let btn = egui::Button::new(RichText::new(label).size(12.0).color(fg))
                         .fill(fill)
                         .stroke(Stroke::NONE)

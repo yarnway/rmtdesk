@@ -392,9 +392,7 @@ pub async fn run_host_session(
             allow_audio: rg.allow_audio,
             monitor_index: rg.monitor_index,
         }
-    } else if config.auto_accept
-        || matches!(grant_kind, AuthGrantKind::PermanentCode { auto_accept: true })
-    {
+    } else if config.auto_accept || grant_kind.should_auto_accept() {
         HostConsentDecision {
             approved: true,
             allow_control: config.auto_accept_allow_control,

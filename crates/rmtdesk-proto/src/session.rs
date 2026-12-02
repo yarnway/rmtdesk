@@ -303,8 +303,8 @@ mod tests {
     use crate::crypto::{build_handshake_transcript, EphemeralKeyPair, SessionCipher};
     use crate::identity::{verify_device_signature, DeviceIdentity};
     use crate::invite::{
-        format_invite_text, parse_invite_text, AuthGrantKind, InviteError, InviteManager,
-        RemoteAuthMode,
+        format_invite_text, parse_invite_text, AuthGrantKind, CodeVerificationKind,
+        ConnectAuthMode, InviteError, InviteManager,
     };
     use crate::signaling::{unwrap_udp_relay, wrap_udp_relay};
 
@@ -368,26 +368,35 @@ mod tests {
         assert_eq!(parsed_code, code);
 
         assert_eq!(mgr.verify_and_consume("00000000"), Err(InviteError::WrongCode));
-        assert_eq!(mgr.verify_and_consume(&code), Ok(AuthGrantKind::OneTimeCode));
+        assert_eq!(
+            mgr.verify_and_consume(&code),
+            Ok(AuthGrantKind::OneTimeCode { auto_accept: true })
+        );
         assert_eq!(
             mgr.verify_and_consume(&code),
             Err(InviteError::NoActiveInvitation)
         );
 
-        mgr.set_permanent_code(Some("Secret123!".into()), true);
-        // Under CodeAndManualConfirm, permanent code is valid but still asks for manual confirm
-        assert_eq!(
-            mgr.verify_and_consume("Secret123!"),
-            Ok(AuthGrantKind::PermanentCode { auto_accept: false })
-        );
-        // Under CustomCode, permanent code supports unattended auto-accept
-        mgr.set_auth_mode(RemoteAuthMode::CustomCode);
+        mgr.set_permanent_code(Some("Secret123!".into()));
+        // Default policy: CodeOnly + Both -> connects directly with custom code
         assert_eq!(
             mgr.verify_and_consume("Secret123!"),
             Ok(AuthGrantKind::PermanentCode { auto_accept: true })
         );
-        // Under ManualConfirmOnly, empty code is accepted for manual host confirmation
-        mgr.set_auth_mode(RemoteAuthMode::ManualConfirmOnly);
+        // TemporaryOnly rejects custom permanent code
+        mgr.set_auth_policy(ConnectAuthMode::CodeOnly, CodeVerificationKind::TemporaryOnly);
+        assert_eq!(
+            mgr.verify_and_consume("Secret123!"),
+            Err(InviteError::NoActiveInvitation)
+        );
+        // CodeAndManualConfirm requires manual approval after verifying code
+        mgr.set_auth_policy(ConnectAuthMode::CodeAndManualConfirm, CodeVerificationKind::CustomOnly);
+        assert_eq!(
+            mgr.verify_and_consume("Secret123!"),
+            Ok(AuthGrantKind::PermanentCode { auto_accept: false })
+        );
+        // ManualConfirmOnly accepts empty code for manual host confirmation
+        mgr.set_auth_policy(ConnectAuthMode::ManualConfirmOnly, CodeVerificationKind::Both);
         assert_eq!(
             mgr.verify_and_consume(""),
             Ok(AuthGrantKind::ManualConfirmOnly)
@@ -399,7 +408,7 @@ mod tests {
             Err(InviteError::RemoteAssistDisabled)
         );
         mgr.set_allow_remote_assist(true);
-        mgr.set_auth_mode(RemoteAuthMode::CustomCode);
+        mgr.set_auth_policy(ConnectAuthMode::CodeOnly, CodeVerificationKind::CustomOnly);
 
         for _ in 0..3 {
             let _ = mgr.verify_and_consume("wrongpwd");
