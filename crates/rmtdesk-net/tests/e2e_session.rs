@@ -406,7 +406,7 @@ async fn e2e_udp_relay_and_tcp_relay_tiers_and_unattended_password() {
     invites
         .lock()
         .await
-        .set_unattended_password(Some("MyWorkPC#2026".into()));
+        .set_permanent_code(Some("MyWorkPC#2026".into()), true);
 
     let host_id_c = Arc::clone(&host_id);
     let invites_c = Arc::clone(&invites);

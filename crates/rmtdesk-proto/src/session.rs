@@ -8,79 +8,98 @@ pub const ALL_MONITORS_INDEX: u32 = u32::MAX;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QualityPreset {
-    Fast,     // 1280x720 @ 30fps, 2.5 Mbps
     #[default]
+    Auto,     // Dynamically adjusts resolution, FPS & bitrate by live RTT/loss (720p30 <-> 1080p60 <-> 1440p60)
+    Fast,     // 1280x720 @ 30fps, 2.5 Mbps
     Balanced, // 1920x1080 @ 60fps, 12 Mbps
     Detail,   // 2560x1440 @ 60fps, 24 Mbps
     Ultra,    // 3840x2160 @ 60fps, 45 Mbps
 }
 
 impl QualityPreset {
-    pub const ALL: [QualityPreset; 4] = [
+    pub const ALL: [QualityPreset; 5] = [
+        QualityPreset::Auto,
         QualityPreset::Balanced,
         QualityPreset::Detail,
         QualityPreset::Ultra,
         QualityPreset::Fast,
     ];
 
+    /// Concrete initial encoding tier when starting a session (`Auto` starts at 1080p60 `Balanced`).
+    pub fn initial_tier(self) -> QualityPreset {
+        match self {
+            QualityPreset::Auto => QualityPreset::Balanced,
+            other => other,
+        }
+    }
+
     pub fn label_zh(self) -> &'static str {
         match self {
+            QualityPreset::Auto => "自动 · 随网络智能调节",
             QualityPreset::Balanced => "高清 · 1080p / 60 fps",
             QualityPreset::Detail => "超清 · 1440p / 60 fps",
             QualityPreset::Ultra => "原画 · 4K / 60 fps",
-            QualityPreset::Fast => "流畅省流 · 720p / 30 fps",
+            QualityPreset::Fast => "流畅 · 720p / 30 fps",
         }
     }
 
     pub fn short_label(self) -> &'static str {
         match self {
-            QualityPreset::Fast => "720p30",
-            QualityPreset::Balanced => "1080p60",
-            QualityPreset::Detail => "1440p60",
-            QualityPreset::Ultra => "4K60",
+            QualityPreset::Auto => "自动",
+            QualityPreset::Fast => "720p",
+            QualityPreset::Balanced => "1080p",
+            QualityPreset::Detail => "2K",
+            QualityPreset::Ultra => "4K",
         }
     }
 
     pub fn max_width(self) -> u32 {
-        match self {
+        match self.initial_tier() {
             QualityPreset::Fast => 1280,
             QualityPreset::Balanced => 1920,
             QualityPreset::Detail => 2560,
             QualityPreset::Ultra => 3840,
+            QualityPreset::Auto => 1920,
         }
     }
 
     pub fn max_height(self) -> u32 {
-        match self {
+        match self.initial_tier() {
             QualityPreset::Fast => 720,
             QualityPreset::Balanced => 1080,
             QualityPreset::Detail => 1440,
             QualityPreset::Ultra => 2160,
+            QualityPreset::Auto => 1080,
         }
     }
 
     pub fn max_fps(self) -> u32 {
-        match self {
+        match self.initial_tier() {
             QualityPreset::Fast => 30,
-            QualityPreset::Balanced | QualityPreset::Detail | QualityPreset::Ultra => 60,
+            QualityPreset::Balanced
+            | QualityPreset::Detail
+            | QualityPreset::Ultra
+            | QualityPreset::Auto => 60,
         }
     }
 
     pub fn bitrate_bps(self) -> u32 {
-        match self {
+        match self.initial_tier() {
             QualityPreset::Fast => 2_500_000,
             QualityPreset::Balanced => 12_000_000,
             QualityPreset::Detail => 24_000_000,
             QualityPreset::Ultra => 45_000_000,
+            QualityPreset::Auto => 12_000_000,
         }
     }
 
     pub fn min_abr_bitrate_bps(self) -> u32 {
-        match self {
+        match self.initial_tier() {
             QualityPreset::Fast => 600_000,
             QualityPreset::Balanced => 1_500_000,
             QualityPreset::Detail => 3_000_000,
             QualityPreset::Ultra => 6_000_000,
+            QualityPreset::Auto => 1_500_000,
         }
     }
 
@@ -354,15 +373,15 @@ mod tests {
             Err(InviteError::NoActiveInvitation)
         );
 
-        mgr.set_unattended_password(Some("Secret123!".into()));
+        mgr.set_permanent_code(Some("Secret123!".into()), true);
         assert_eq!(
             mgr.verify_and_consume("Secret123!"),
-            Ok(AuthGrantKind::UnattendedPassword)
+            Ok(AuthGrantKind::PermanentCode { auto_accept: true })
         );
-        // Unattended password remains valid for subsequent sessions
+        // Custom permanent code remains valid for subsequent sessions
         assert_eq!(
             mgr.verify_and_consume("Secret123!"),
-            Ok(AuthGrantKind::UnattendedPassword)
+            Ok(AuthGrantKind::PermanentCode { auto_accept: true })
         );
 
         for _ in 0..3 {

@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory)][string]$PreviousMsi,
     [Parameter(Mandatory)][string]$CurrentMsi
 )
@@ -57,7 +57,7 @@ try {
         throw 'Installed binary or Start Menu shortcut missing'
     }
     $idBefore = Get-ClientIdentity "$target\rmtdesk-client.exe" $dataDir 'before'
-    if ($idBefore -notmatch '^[0-9a-f]{20}$') { throw "Invalid Device ID before upgrade: '$idBefore'" }
+    if ($idBefore -notmatch '^[1-9][0-9]{8}$') { throw "Invalid 9-digit Device ID before upgrade: '$idBefore'" }
     Write-Host "   Installed OK. DPAPI Device ID = $idBefore"
 
     Write-Host "2. Upgrading to current MSI ($new)..."

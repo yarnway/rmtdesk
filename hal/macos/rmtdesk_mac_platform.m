@@ -44,6 +44,82 @@ int32_t rmtdesk_activate_existing_window(const char* title_substring) {
     return 0;
 }
 
+int32_t rmtdesk_window_set_visible(const char* title_substring, int32_t visible) {
+    (void)title_substring;
+    (void)visible;
+    return 0;
+}
+
+int32_t rmtdesk_window_post_close(const char* title_substring) {
+    (void)title_substring;
+    return 0;
+}
+
+int32_t rmtdesk_open_url(const char* url_utf8) {
+    if (!url_utf8 || !url_utf8[0]) return RMTDESK_ERR_INVALID_ARG;
+    @autoreleasepool {
+        NSURL* url = [NSURL URLWithString:[NSString stringWithUTF8String:url_utf8]];
+        return (url && [[NSWorkspace sharedWorkspace] openURL:url]) ? RMTDESK_OK : RMTDESK_ERR_PLATFORM;
+    }
+}
+
+int32_t rmtdesk_launch_msi_installer(const char* msi_path_utf8) {
+    (void)msi_path_utf8;
+    return RMTDESK_ERR_PLATFORM;
+}
+
+RmtdeskTray* rmtdesk_tray_create(
+    const uint8_t* icon_rgba,
+    uint32_t icon_size,
+    const char* tooltip_utf8,
+    RmtdeskTrayCallback cb,
+    void* user_data
+) {
+    (void)icon_rgba;
+    (void)icon_size;
+    (void)tooltip_utf8;
+    (void)cb;
+    (void)user_data;
+    return NULL;
+}
+
+void rmtdesk_tray_set_tooltip(RmtdeskTray* tray, const char* tooltip_utf8) {
+    (void)tray;
+    (void)tooltip_utf8;
+}
+
+void rmtdesk_tray_destroy(RmtdeskTray* tray) {
+    (void)tray;
+}
+
+int32_t rmtdesk_http_get_utf8(
+    const char* url_utf8,
+    const char* user_agent_utf8,
+    char** out_body,
+    uint32_t* out_len
+) {
+    (void)url_utf8;
+    (void)user_agent_utf8;
+    (void)out_body;
+    (void)out_len;
+    return RMTDESK_ERR_PLATFORM;
+}
+
+int32_t rmtdesk_http_download_file(
+    const char* url_utf8,
+    const char* user_agent_utf8,
+    const char* dest_path_utf8,
+    RmtdeskDownloadProgressCb progress_cb,
+    void* user_data
+) {
+    (void)url_utf8;
+    (void)user_agent_utf8;
+    (void)dest_path_utf8;
+    (void)progress_cb;
+    (void)user_data;
+    return RMTDESK_ERR_PLATFORM;
+}
+
 void rmtdesk_show_error_dialog(const char* title_utf8, const char* message_utf8) {
     @autoreleasepool {
         NSAlert* alert = [[NSAlert alloc] init];

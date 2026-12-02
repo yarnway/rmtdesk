@@ -21,10 +21,15 @@ pub struct SavedDevice {
 pub struct AppConfig {
     pub server_addr: String,
     pub server_token: String,
+    #[serde(default = "default_true")]
     pub embedded_server_enabled: bool,
+    #[serde(default = "default_port")]
     pub embedded_server_port: u16,
+    #[serde(default)]
     pub default_quality: QualityPreset,
+    #[serde(default)]
     pub transport_pref: TransportPreference,
+    #[serde(default = "default_true")]
     pub cross_os_shortcut_swap: bool,
     #[serde(default = "default_true")]
     pub auto_clipboard: bool,
@@ -32,9 +37,17 @@ pub struct AppConfig {
     pub share_audio_default: bool,
     #[serde(default)]
     pub default_host_monitor: u32,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default = "default_true")]
     pub dark_mode: bool,
-    pub unattended_enabled: bool,
-    pub unattended_secret_blob: Option<Vec<u8>>,
+    #[serde(default, alias = "unattended_enabled")]
+    pub permanent_code_enabled: bool,
+    #[serde(default = "default_true")]
+    pub permanent_code_auto_accept: bool,
+    #[serde(default, alias = "unattended_secret_blob")]
+    pub permanent_code_blob: Option<Vec<u8>>,
+    #[serde(default)]
     pub recent_devices: Vec<SavedDevice>,
 }
 
@@ -42,22 +55,28 @@ fn default_true() -> bool {
     true
 }
 
+fn default_port() -> u16 {
+    DEFAULT_SERVER_PORT
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             server_addr: format!("127.0.0.1:{DEFAULT_SERVER_PORT}"),
             server_token: String::new(),
-            embedded_server_enabled: false,
+            embedded_server_enabled: true,
             embedded_server_port: DEFAULT_SERVER_PORT,
-            default_quality: QualityPreset::Balanced,
+            default_quality: QualityPreset::Auto,
             transport_pref: TransportPreference::AutoDirectFirst,
             cross_os_shortcut_swap: true,
             auto_clipboard: true,
             share_audio_default: true,
             default_host_monitor: 0,
+            close_to_tray: true,
             dark_mode: true,
-            unattended_enabled: false,
-            unattended_secret_blob: None,
+            permanent_code_enabled: false,
+            permanent_code_auto_accept: true,
+            permanent_code_blob: None,
             recent_devices: Vec::new(),
         }
     }
@@ -84,7 +103,10 @@ impl AppConfig {
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("config.json");
         if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&text) {
+            if let Ok(mut cfg) = serde_json::from_str::<Self>(&text) {
+                // Drop legacy 20-char hex recent IDs that cannot parse as 9-digit short IDs
+                cfg.recent_devices
+                    .retain(|d| DeviceId::parse_flexible(&d.device_id).is_ok());
                 return cfg;
             }
         }
@@ -99,37 +121,44 @@ impl AppConfig {
         }
     }
 
-    pub fn load_unattended_password(&self) -> Option<String> {
-        if !self.unattended_enabled {
+    pub fn load_permanent_code(&self) -> Option<String> {
+        if !self.permanent_code_enabled {
             return None;
         }
-        let blob = self.unattended_secret_blob.as_ref()?;
+        let blob = self.permanent_code_blob.as_ref()?;
         let plain = secret_unprotect(blob).ok()?;
-        String::from_utf8(plain).ok().filter(|s| s.len() >= 6)
+        String::from_utf8(plain)
+            .ok()
+            .filter(|s| (6..=32).contains(&s.len()))
     }
 
-    pub fn set_unattended_password(&mut self, password: Option<&str>) {
-        match password.map(str::trim).filter(|s| s.len() >= 6) {
+    pub fn set_permanent_code(&mut self, code: Option<&str>, auto_accept: bool) {
+        match code.map(str::trim).filter(|s| (6..=32).contains(&s.len())) {
             Some(pwd) => {
                 if let Ok(blob) = secret_protect(pwd.as_bytes()) {
-                    self.unattended_secret_blob = Some(blob);
-                    self.unattended_enabled = true;
+                    self.permanent_code_blob = Some(blob);
+                    self.permanent_code_enabled = true;
+                    self.permanent_code_auto_accept = auto_accept;
                 }
             }
             None => {
-                self.unattended_enabled = false;
-                self.unattended_secret_blob = None;
+                self.permanent_code_enabled = false;
+                self.permanent_code_blob = None;
             }
         }
     }
 
     pub fn record_recent_device(&mut self, id: DeviceId, alias_hint: &str, os: OsKind) {
-        let hex = id.to_hex();
+        let compact = id.to_compact();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        if let Some(existing) = self.recent_devices.iter_mut().find(|d| d.device_id == hex) {
+        if let Some(existing) = self
+            .recent_devices
+            .iter_mut()
+            .find(|d| d.device_id == compact)
+        {
             existing.last_connected_unix = now;
             existing.os = os;
             if existing.alias.is_empty() && !alias_hint.is_empty() {
@@ -137,7 +166,7 @@ impl AppConfig {
             }
         } else {
             self.recent_devices.push(SavedDevice {
-                device_id: hex,
+                device_id: compact,
                 alias: alias_hint.to_string(),
                 os,
                 last_connected_unix: now,

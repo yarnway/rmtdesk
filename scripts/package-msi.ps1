@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '0.6.0',
+    [string]$Version = '0.7.0',
     [string]$Payload = 'dist',
     [string]$OutputDir = 'dist'
 )
@@ -59,11 +59,11 @@ $payloadWxs = Join-Path $work 'Payload.wxs'
 $digest = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes("RMTDesk.Windows.x64/$Version"))
 $productCode = [guid]::new([byte[]]$digest[0..15]).ToString('B')
 
-& "$wixSdk\tools\candle.exe" -nologo -arch x64 "-dVersion=$Version" "-dProductCode=$productCode" -out "$work\" "installer\RMTDesk.wxs" $payloadWxs | Out-Host
+& "$wixSdk\tools\candle.exe" -nologo -arch x64 -ext WixUtilExtension "-dVersion=$Version" "-dProductCode=$productCode" -out "$work\" "installer\RMTDesk.wxs" $payloadWxs | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'WiX candle compilation failed' }
 
 $msi = Join-Path (Resolve-Path $OutputDir) "RMTDesk-$Version-x64.msi"
-& "$wixSdk\tools\light.exe" -nologo -sice:ICE91 -ext WixUIExtension -cultures:zh-cn -pdbout "$work\RMTDesk.wixpdb" -out $msi "$work\RMTDesk.wixobj" "$work\Payload.wixobj" | Out-Host
+& "$wixSdk\tools\light.exe" -nologo -sice:ICE91 -ext WixUIExtension -ext WixUtilExtension -cultures:zh-cn -pdbout "$work\RMTDesk.wixpdb" -out $msi "$work\RMTDesk.wixobj" "$work\Payload.wixobj" | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'WiX light linking/validation failed' }
 
 Write-Output $msi

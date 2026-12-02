@@ -27,7 +27,7 @@ pub enum InviteError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthGrantKind {
     OneTimeCode,
-    UnattendedPassword,
+    PermanentCode { auto_accept: bool },
     ReconnectToken,
 }
 
@@ -84,9 +84,9 @@ pub fn generate_8_digit_code() -> String {
     }
 }
 
-/// Formats full copyable invite string compatible with RMTDesk convention: `RMTDesk <20-hex-id> <8-digit-code>`.
+/// Formats full copyable invite string: `RMTDesk <9-digit-id> <code>`.
 pub fn format_invite_text(device_id: &DeviceId, code: &str) -> String {
-    format!("RMTDesk {} {}", device_id.to_hex(), code)
+    format!("RMTDesk {} {}", device_id.to_grouped(), code)
 }
 
 /// Parses a pasted invite string (`RMTDesk <id> <code>`, tolerant of spaces/dashes in ID).
@@ -110,12 +110,13 @@ pub fn parse_invite_text(text: &str) -> Option<(DeviceId, String)> {
     Some((id, code.to_string()))
 }
 
-/// Host-side authenticator supporting BOTH 8-digit one-time verification code
-/// and optional unattended access password (disabled by default), with shared rate limiting.
+/// Host-side authenticator supporting BOTH temporary 8-digit verification code
+/// and user-defined permanent verification code (like a permanent password), with shared rate limiting.
 #[derive(Default)]
 pub struct InviteManager {
     active: Option<Invitation>,
-    unattended_password: Option<String>,
+    permanent_code: Option<String>,
+    permanent_auto_accept: bool,
     reconnect_token: Option<StoredReconnectToken>,
     failures: Vec<Instant>,
 }
@@ -181,19 +182,21 @@ impl InviteManager {
         self.active.as_ref()
     }
 
-    pub fn set_unattended_password(&mut self, password: Option<String>) {
-        self.unattended_password = password.and_then(|p| {
+    /// Sets or clears the user-defined permanent verification code (6..=32 chars).
+    pub fn set_permanent_code(&mut self, code: Option<String>, auto_accept: bool) {
+        self.permanent_code = code.and_then(|p| {
             let trimmed = p.trim().to_string();
-            if trimmed.len() >= 6 {
+            if (6..=32).contains(&trimmed.len()) {
                 Some(trimmed)
             } else {
                 None
             }
         });
+        self.permanent_auto_accept = self.permanent_code.is_some() && auto_accept;
     }
 
-    pub fn has_unattended_password(&self) -> bool {
-        self.unattended_password.is_some()
+    pub fn permanent_code(&self) -> Option<&str> {
+        self.permanent_code.as_deref()
     }
 
     fn prune_failures(&mut self) {
@@ -202,7 +205,8 @@ impl InviteManager {
             .retain(|t| now.saturating_duration_since(*t) < RATE_LIMIT_WINDOW);
     }
 
-    /// Constant-time check against active 8-digit code (consumed immediately) or optional unattended password.
+    /// Constant-time check against active 8-digit temporary code (consumed immediately)
+    /// or user-defined permanent verification code (remains valid across sessions).
     pub fn verify_and_consume(&mut self, submitted_code: &str) -> Result<AuthGrantKind, InviteError> {
         self.prune_failures();
         if self.failures.len() >= RATE_LIMIT_MAX_FAILURES {
@@ -225,15 +229,17 @@ impl InviteManager {
             }
         }
 
-        if let Some(ref pwd) = self.unattended_password {
+        if let Some(ref pwd) = self.permanent_code {
             let expected = pwd.as_bytes();
             if expected.len() == actual.len() && bool::from(expected.ct_eq(actual)) {
-                return Ok(AuthGrantKind::UnattendedPassword);
+                return Ok(AuthGrantKind::PermanentCode {
+                    auto_accept: self.permanent_auto_accept,
+                });
             }
         }
 
         self.failures.push(Instant::now());
-        if self.active.is_none() && self.unattended_password.is_none() {
+        if self.active.is_none() && self.permanent_code.is_none() {
             if had_expired {
                 Err(InviteError::Expired)
             } else {

@@ -389,7 +389,9 @@ pub async fn run_host_session(
             allow_audio: rg.allow_audio,
             monitor_index: rg.monitor_index,
         }
-    } else if config.auto_accept || grant_kind == AuthGrantKind::UnattendedPassword {
+    } else if config.auto_accept
+        || matches!(grant_kind, AuthGrantKind::PermanentCode { auto_accept: true })
+    {
         HostConsentDecision {
             approved: true,
             allow_control: config.auto_accept_allow_control,
@@ -660,14 +662,24 @@ pub async fn run_host_session(
                         let _ = cap_cmd_tx.send(CaptureThreadCmd::ForceKeyframe);
                     }
                     Ok(SessionMsg::NetworkFeedback(fb)) => {
-                        if let Some(new_br) = abr.on_feedback(fb) {
+                        let act = abr.on_feedback(fb);
+                        if let Some(new_tier) = act.new_tier {
+                            info!(
+                                ?new_tier,
+                                loss = fb.loss_permille,
+                                rtt = fb.rtt_ms,
+                                "Auto quality stepping resolution/FPS tier"
+                            );
+                            let _ = cap_cmd_tx.send(CaptureThreadCmd::SetQuality(new_tier));
+                        }
+                        if let Some(new_br) = act.new_bitrate {
                             debug!(new_br, loss = fb.loss_permille, rtt = fb.rtt_ms, "ABR adjusting encoder bitrate");
                             let _ = cap_cmd_tx.send(CaptureThreadCmd::SetBitrate(new_br));
                         }
                     }
                     Ok(SessionMsg::SetQuality(q)) => {
-                        let new_br = abr.set_preset(q);
-                        let _ = cap_cmd_tx.send(CaptureThreadCmd::SetQuality(q));
+                        let (eff_tier, new_br) = abr.set_preset(q);
+                        let _ = cap_cmd_tx.send(CaptureThreadCmd::SetQuality(eff_tier));
                         let _ = cap_cmd_tx.send(CaptureThreadCmd::SetBitrate(new_br));
                         let _ = sender.send_control(&SessionMsg::QualityApplied { quality: q, ok: true }).await;
                     }
@@ -899,7 +911,7 @@ fn host_audio_capture_thread(
 fn host_capture_encode_thread(
     source: CaptureSource,
     mut monitor_index: u32,
-    mut preset: QualityPreset,
+    preset: QualityPreset,
     cmd_rx: std::sync::mpsc::Receiver<CaptureThreadCmd>,
     frame_tx: mpsc::Sender<(SessionMsg, u32, u32, bool)>,
     stop_flag: Arc<AtomicBool>,
@@ -935,6 +947,7 @@ fn host_capture_encode_thread(
         }
     };
 
+    let mut preset = preset.initial_tier();
     let (mut enc_w, mut enc_h) = preset.fit_dimensions(src_w, src_h);
     let mut encoder = match H264Encoder::new(enc_w, enc_h, preset.max_fps(), preset.bitrate_bps()) {
         Ok(e) => {
@@ -989,7 +1002,7 @@ fn host_capture_encode_thread(
                     }
                 }
                 CaptureThreadCmd::SetQuality(q) => {
-                    preset = q;
+                    preset = q.initial_tier();
                     let (nw, nh) = preset.fit_dimensions(src_w, src_h);
                     enc_w = nw;
                     enc_h = nh;

@@ -47,6 +47,19 @@ pub struct RmtdeskAudioPlayer {
     _private: [u8; 0],
 }
 
+pub const RMTDESK_TRAY_EVENT_SHOW: i32 = 1;
+pub const RMTDESK_TRAY_EVENT_COPY_ID: i32 = 2;
+pub const RMTDESK_TRAY_EVENT_QUIT: i32 = 3;
+
+#[repr(C)]
+pub struct RmtdeskTray {
+    _private: [u8; 0],
+}
+
+pub type RmtdeskTrayCallback = extern "C" fn(event_id: i32, user_data: *mut c_void);
+pub type RmtdeskDownloadProgressCb =
+    extern "C" fn(downloaded: u64, total: u64, user_data: *mut c_void);
+
 #[repr(C)]
 pub struct RmtdeskInputState {
     _private: [u8; 0],
@@ -160,8 +173,36 @@ extern "C" {
     pub fn rmtdesk_single_instance_acquire(mutex_name: *const c_char) -> *mut c_void;
     pub fn rmtdesk_single_instance_release(handle: *mut c_void);
     pub fn rmtdesk_activate_existing_window(title_substring: *const c_char) -> i32;
+    pub fn rmtdesk_window_set_visible(title_substring: *const c_char, visible: i32) -> i32;
+    pub fn rmtdesk_window_post_close(title_substring: *const c_char) -> i32;
     pub fn rmtdesk_show_error_dialog(title_utf8: *const c_char, message_utf8: *const c_char);
     pub fn rmtdesk_pick_file_utf8(out_path: *mut c_char, cap: u32) -> i32;
+    pub fn rmtdesk_open_url(url_utf8: *const c_char) -> i32;
+    pub fn rmtdesk_launch_msi_installer(msi_path_utf8: *const c_char) -> i32;
+
+    pub fn rmtdesk_tray_create(
+        icon_rgba: *const u8,
+        icon_size: u32,
+        tooltip_utf8: *const c_char,
+        cb: RmtdeskTrayCallback,
+        user_data: *mut c_void,
+    ) -> *mut RmtdeskTray;
+    pub fn rmtdesk_tray_set_tooltip(tray: *mut RmtdeskTray, tooltip_utf8: *const c_char);
+    pub fn rmtdesk_tray_destroy(tray: *mut RmtdeskTray);
+
+    pub fn rmtdesk_http_get_utf8(
+        url_utf8: *const c_char,
+        user_agent_utf8: *const c_char,
+        out_body: *mut *mut c_char,
+        out_len: *mut u32,
+    ) -> i32;
+    pub fn rmtdesk_http_download_file(
+        url_utf8: *const c_char,
+        user_agent_utf8: *const c_char,
+        dest_path_utf8: *const c_char,
+        progress_cb: Option<RmtdeskDownloadProgressCb>,
+        user_data: *mut c_void,
+    ) -> i32;
     pub fn rmtdesk_secret_protect(
         plain: *const u8,
         plain_len: u32,

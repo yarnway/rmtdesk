@@ -20,6 +20,8 @@ fn main() {
             let sources = [
                 "rmtdesk_win_display.c",
                 "rmtdesk_win_platform.c",
+                "rmtdesk_win_tray.c",
+                "rmtdesk_win_http.c",
                 "rmtdesk_win_input.c",
                 "rmtdesk_win_capture.c",
                 "rmtdesk_win_codec.c",
@@ -39,8 +41,8 @@ fn main() {
                 .compile("rmtdesk_hal");
 
             for lib in [
-                "user32", "gdi32", "comdlg32", "ole32", "oleaut32", "uuid", "shell32", "crypt32",
-                "d3d11", "dxgi", "dxguid", "mfplat", "mf", "mfuuid",
+                "user32", "gdi32", "comdlg32", "winhttp", "ole32", "oleaut32", "uuid", "shell32",
+                "crypt32", "d3d11", "dxgi", "dxguid", "mfplat", "mf", "mfuuid",
             ] {
                 println!("cargo:rustc-link-lib={}", lib);
             }

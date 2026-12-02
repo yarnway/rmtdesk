@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod icon;
+mod updater;
 mod viewer_input;
 
 use std::io::Write;
@@ -133,7 +134,7 @@ fn main() -> eframe::Result<()> {
 
     if args.print_identity {
         let id = load_or_create_identity(&data_dir);
-        println!("{}", id.device_id().to_hex());
+        println!("{}", id.device_id().to_compact());
         return Ok(());
     }
 
@@ -193,10 +194,10 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("RMTDesk")
-            .with_title(format!("RMTDesk · 跨平台原生远程桌面 v{}", env!("CARGO_PKG_VERSION")))
+            .with_title("RMTDesk")
             .with_icon(Arc::new(icon::build_app_icon()))
-            .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([860.0, 580.0]),
+            .with_inner_size([1060.0, 680.0])
+            .with_min_inner_size([840.0, 560.0]),
         ..Default::default()
     };
 

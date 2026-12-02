@@ -1,10 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
-<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
+     xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
   <Product Id="$(var.ProductCode)" Name="RMTDesk 远程桌面" Manufacturer="RMTDesk" Language="2052" Codepage="936"
            Version="$(var.Version)" UpgradeCode="C4E19A72-5D3B-4A8E-B612-8F03D4C97E21">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" Platform="x64" SummaryCodepage="936"/>
     <MajorUpgrade Schedule="afterInstallInitialize"
                   DowngradeErrorMessage="已安装更高版本的 RMTDesk 远程桌面。请使用相同或更新版本的安装程序。"/>
+    <util:CloseApplication Id="CloseRmtDeskClient" Target="rmtdesk-client.exe"
+                           CloseMessage="no" TerminateProcess="1" RebootPrompt="no" Sequence="1"/>
+    <util:CloseApplication Id="CloseRmtDeskServer" Target="rmtdesk-server.exe"
+                           CloseMessage="no" TerminateProcess="1" RebootPrompt="no" Sequence="2"/>
     <MediaTemplate EmbedCab="yes"/>
     <Icon Id="AppIcon.ico" SourceFile="installer\rmtdesk.ico"/>
     <Property Id="ARPPRODUCTICON" Value="AppIcon.ico"/>

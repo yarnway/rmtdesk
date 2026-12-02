@@ -31,6 +31,31 @@ pub fn activate_existing_window(title_substring: &str) -> bool {
     unsafe { sys::rmtdesk_activate_existing_window(cstr.as_ptr()) != 0 }
 }
 
+pub fn window_set_visible(title_substring: &str, visible: bool) -> bool {
+    let Ok(cstr) = CString::new(title_substring) else {
+        return false;
+    };
+    unsafe { sys::rmtdesk_window_set_visible(cstr.as_ptr(), if visible { 1 } else { 0 }) != 0 }
+}
+
+pub fn window_post_close(title_substring: &str) -> bool {
+    let Ok(cstr) = CString::new(title_substring) else {
+        return false;
+    };
+    unsafe { sys::rmtdesk_window_post_close(cstr.as_ptr()) != 0 }
+}
+
+pub fn open_url(url: &str) -> Result<(), FfiError> {
+    let cstr = CString::new(url).map_err(|_| FfiError::InvalidArg)?;
+    FfiError::from_code(unsafe { sys::rmtdesk_open_url(cstr.as_ptr()) })
+}
+
+pub fn launch_msi_installer(msi_path: &std::path::Path) -> Result<(), FfiError> {
+    let s = msi_path.to_str().ok_or(FfiError::InvalidArg)?;
+    let cstr = CString::new(s).map_err(|_| FfiError::InvalidArg)?;
+    FfiError::from_code(unsafe { sys::rmtdesk_launch_msi_installer(cstr.as_ptr()) })
+}
+
 pub fn show_error_dialog(title: &str, message: &str) {
     let t = CString::new(title).unwrap_or_else(|_| CString::new("RMTDesk").unwrap());
     let m = CString::new(message).unwrap_or_else(|_| CString::new("Unexpected error").unwrap());

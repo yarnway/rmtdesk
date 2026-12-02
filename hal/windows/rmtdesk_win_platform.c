@@ -1,8 +1,10 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #include <wincrypt.h>
 #include <shlobj.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "rmtdesk_hal.h"
@@ -48,41 +50,93 @@ void rmtdesk_single_instance_release(void* handle) {
     }
 }
 
-typedef struct ActivateWinCtx {
+typedef struct FindWinCtx {
     wchar_t needle[128];
     DWORD self_pid;
-    int32_t found;
-} ActivateWinCtx;
+    int32_t match_self_only;
+    HWND found;
+} FindWinCtx;
 
-static BOOL CALLBACK enum_activate_proc(HWND hwnd, LPARAM lparam) {
-    ActivateWinCtx* ctx = (ActivateWinCtx*)lparam;
-    if (!IsWindowVisible(hwnd)) return TRUE;
+static BOOL CALLBACK enum_find_win_proc(HWND hwnd, LPARAM lparam) {
+    FindWinCtx* ctx = (FindWinCtx*)lparam;
+    if (GetWindow(hwnd, GW_OWNER) != NULL) return TRUE;
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == ctx->self_pid) return TRUE;
+    if (ctx->match_self_only) {
+        if (pid != ctx->self_pid) return TRUE;
+    } else {
+        if (pid == ctx->self_pid) return TRUE;
+    }
+    wchar_t cls[64];
+    if (GetClassNameW(hwnd, cls, 64) > 0 && wcscmp(cls, L"RMTDeskTrayHiddenWindowClass") == 0) {
+        return TRUE;
+    }
     wchar_t title[256];
     if (GetWindowTextW(hwnd, title, 256) <= 0) return TRUE;
     if (wcsstr(title, ctx->needle) != NULL) {
-        if (IsIconic(hwnd)) {
-            ShowWindow(hwnd, SW_RESTORE);
-        } else {
-            ShowWindow(hwnd, SW_SHOW);
-        }
-        SetForegroundWindow(hwnd);
-        ctx->found = 1;
+        ctx->found = hwnd;
         return FALSE;
     }
     return TRUE;
 }
 
-int32_t rmtdesk_activate_existing_window(const char* title_substring) {
-    if (!title_substring || !title_substring[0]) return 0;
-    ActivateWinCtx ctx;
+static HWND find_window_by_title(const char* title_substring, int32_t match_self_only) {
+    if (!title_substring || !title_substring[0]) return NULL;
+    FindWinCtx ctx;
     ZeroMemory(&ctx, sizeof(ctx));
     ctx.self_pid = GetCurrentProcessId();
-    if (MultiByteToWideChar(CP_UTF8, 0, title_substring, -1, ctx.needle, 128) <= 0) return 0;
-    EnumWindows(enum_activate_proc, (LPARAM)&ctx);
+    ctx.match_self_only = match_self_only;
+    if (MultiByteToWideChar(CP_UTF8, 0, title_substring, -1, ctx.needle, 128) <= 0) return NULL;
+    EnumWindows(enum_find_win_proc, (LPARAM)&ctx);
     return ctx.found;
+}
+
+int32_t rmtdesk_activate_existing_window(const char* title_substring) {
+    HWND hwnd = find_window_by_title(title_substring, 0);
+    if (!hwnd) return 0;
+    ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(hwnd);
+    return 1;
+}
+
+int32_t rmtdesk_window_set_visible(const char* title_substring, int32_t visible) {
+    HWND hwnd = find_window_by_title(title_substring, 1);
+    if (!hwnd) return 0;
+    if (visible) {
+        ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+        SetForegroundWindow(hwnd);
+    } else {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+    return 1;
+}
+
+int32_t rmtdesk_window_post_close(const char* title_substring) {
+    HWND hwnd = find_window_by_title(title_substring, 1);
+    if (!hwnd) return 0;
+    if (!IsWindowVisible(hwnd)) {
+        ShowWindow(hwnd, SW_SHOWNA);
+    }
+    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    return 1;
+}
+
+int32_t rmtdesk_open_url(const char* url_utf8) {
+    if (!url_utf8 || !url_utf8[0]) return RMTDESK_ERR_INVALID_ARG;
+    wchar_t wurl[1024];
+    if (MultiByteToWideChar(CP_UTF8, 0, url_utf8, -1, wurl, 1024) <= 0) return RMTDESK_ERR_INVALID_ARG;
+    INT_PTR rc = (INT_PTR)ShellExecuteW(NULL, L"open", wurl, NULL, NULL, SW_SHOWNORMAL);
+    return rc > 32 ? RMTDESK_OK : RMTDESK_ERR_PLATFORM;
+}
+
+int32_t rmtdesk_launch_msi_installer(const char* msi_path_utf8) {
+    if (!msi_path_utf8 || !msi_path_utf8[0]) return RMTDESK_ERR_INVALID_ARG;
+    wchar_t wpath[1024];
+    if (MultiByteToWideChar(CP_UTF8, 0, msi_path_utf8, -1, wpath, 1024) <= 0) return RMTDESK_ERR_INVALID_ARG;
+    wchar_t params[1200];
+    _snwprintf_s(params, 1200, _TRUNCATE, L"/i \"%s\" /passive /norestart", wpath);
+    INT_PTR rc = (INT_PTR)ShellExecuteW(NULL, L"open", L"msiexec.exe", params, NULL, SW_SHOWNORMAL);
+    return rc > 32 ? RMTDESK_OK : RMTDESK_ERR_PLATFORM;
 }
 
 void rmtdesk_show_error_dialog(const char* title_utf8, const char* message_utf8) {

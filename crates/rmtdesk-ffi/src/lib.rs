@@ -1,8 +1,10 @@
 pub mod audio;
 pub mod capture;
 pub mod codec;
+pub mod http;
 pub mod input;
 pub mod platform;
+pub mod tray;
 pub(crate) mod sys;
 
 use thiserror::Error;

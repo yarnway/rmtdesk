@@ -46,9 +46,9 @@ pub fn build_handshake_transcript(
     viewer_nonce: &[u8; 32],
     host_nonce: &[u8; 32],
 ) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(HANDSHAKE_DOMAIN.len() + 10 + 32 * 4);
+    let mut buf = Vec::with_capacity(HANDSHAKE_DOMAIN.len() + 4 + 32 * 4);
     buf.extend_from_slice(HANDSHAKE_DOMAIN);
-    buf.extend_from_slice(&target_device_id.0);
+    buf.extend_from_slice(&target_device_id.0.to_le_bytes());
     buf.extend_from_slice(viewer_ephemeral_pk);
     buf.extend_from_slice(host_ephemeral_pk);
     buf.extend_from_slice(viewer_nonce);

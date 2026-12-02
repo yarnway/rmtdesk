@@ -8,61 +8,53 @@ use sha2::{Digest, Sha256};
 
 use crate::ProtoError;
 
-/// Cryptographically bound 80-bit device identifier derived from SHA-256(Ed25519 pubkey)[0..10].
-/// Displayed as 20 lowercase hex characters grouped in blocks of 4: `a1b2 c3d4 e5f6 7890 abcd`.
+/// Compact 9-digit numeric device identifier (`100 000 000`..=`999 999 999`)
+/// deterministically derived from `SHA-256(Ed25519 pubkey)` for easy sharing and typing,
+/// while full 256-bit Ed25519 signatures still authenticate every E2EE session handshake.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct DeviceId(pub [u8; 10]);
+pub struct DeviceId(pub u32);
 
 impl DeviceId {
+    pub const MIN: u32 = 100_000_000;
+    pub const MAX: u32 = 999_999_999;
+
     pub fn from_public_key(pubkey: &[u8; 32]) -> Self {
         let hash = Sha256::digest(pubkey);
-        let mut bytes = [0u8; 10];
-        bytes.copy_from_slice(&hash[..10]);
-        Self(bytes)
+        let raw = u64::from_le_bytes(hash[..8].try_into().unwrap());
+        let num = Self::MIN + (raw % 900_000_000) as u32;
+        Self(num)
     }
 
-    pub fn to_hex(&self) -> String {
-        let mut s = String::with_capacity(20);
-        for b in self.0 {
-            use fmt::Write;
-            let _ = write!(&mut s, "{:02x}", b);
-        }
-        s
+    /// Returns the compact 9-digit string without spaces, e.g. `"482917305"`.
+    pub fn to_compact(self) -> String {
+        format!("{:09}", self.0)
     }
 
-    pub fn to_grouped(&self) -> String {
-        let hex = self.to_hex();
-        format!(
-            "{} {} {} {} {}",
-            &hex[0..4],
-            &hex[4..8],
-            &hex[8..12],
-            &hex[12..16],
-            &hex[16..20]
-        )
+    /// Returns the human-friendly 3-3-3 grouped string, e.g. `"482 917 305"`.
+    pub fn to_grouped(self) -> String {
+        let s = self.to_compact();
+        format!("{} {} {}", &s[0..3], &s[3..6], &s[6..9])
     }
 
     pub fn parse_flexible(input: &str) -> Result<Self, ProtoError> {
         let clean: String = input
             .chars()
-            .filter(|c| !c.is_whitespace() && *c != '-')
-            .map(|c| c.to_ascii_lowercase())
+            .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
             .collect();
-        if clean.len() != 20 {
+        if clean.len() != 9 || !clean.bytes().all(|b| b.is_ascii_digit()) {
             return Err(ProtoError::InvalidDeviceId);
         }
-        let mut out = [0u8; 10];
-        for i in 0..10 {
-            out[i] = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16)
-                .map_err(|_| ProtoError::InvalidDeviceId)?;
+        let num: u32 = clean.parse().map_err(|_| ProtoError::InvalidDeviceId)?;
+        if !(Self::MIN..=Self::MAX).contains(&num) {
+            return Err(ProtoError::InvalidDeviceId);
         }
-        Ok(Self(out))
+        Ok(Self(num))
     }
 }
 
 impl fmt::Display for DeviceId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_hex())
+        f.write_str(&self.to_compact())
     }
 }
 

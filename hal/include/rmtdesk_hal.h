@@ -143,8 +143,46 @@ void rmtdesk_init_dpi_awareness(void);
 void* rmtdesk_single_instance_acquire(const char* mutex_name);
 void rmtdesk_single_instance_release(void* handle);
 int32_t rmtdesk_activate_existing_window(const char* title_substring);
+int32_t rmtdesk_window_set_visible(const char* title_substring, int32_t visible);
+int32_t rmtdesk_window_post_close(const char* title_substring);
 void rmtdesk_show_error_dialog(const char* title_utf8, const char* message_utf8);
 int32_t rmtdesk_pick_file_utf8(char* out_path, uint32_t cap);
+int32_t rmtdesk_open_url(const char* url_utf8);
+int32_t rmtdesk_launch_msi_installer(const char* msi_path_utf8);
+
+/* --- Native System Tray (Windows Shell_NotifyIconW / macOS NSStatusItem) --- */
+#define RMTDESK_TRAY_EVENT_SHOW    1
+#define RMTDESK_TRAY_EVENT_COPY_ID 2
+#define RMTDESK_TRAY_EVENT_QUIT    3
+
+typedef void (*RmtdeskTrayCallback)(int32_t event_id, void* user_data);
+typedef struct RmtdeskTray RmtdeskTray;
+
+RmtdeskTray* rmtdesk_tray_create(
+    const uint8_t* icon_rgba,
+    uint32_t icon_size,
+    const char* tooltip_utf8,
+    RmtdeskTrayCallback cb,
+    void* user_data
+);
+void rmtdesk_tray_set_tooltip(RmtdeskTray* tray, const char* tooltip_utf8);
+void rmtdesk_tray_destroy(RmtdeskTray* tray);
+
+/* --- Native HTTPS Client for Online Update Checks & MSI Downloads (Windows WinHTTP) --- */
+typedef void (*RmtdeskDownloadProgressCb)(uint64_t downloaded, uint64_t total, void* user_data);
+int32_t rmtdesk_http_get_utf8(
+    const char* url_utf8,
+    const char* user_agent_utf8,
+    char** out_body,
+    uint32_t* out_len
+);
+int32_t rmtdesk_http_download_file(
+    const char* url_utf8,
+    const char* user_agent_utf8,
+    const char* dest_path_utf8,
+    RmtdeskDownloadProgressCb progress_cb,
+    void* user_data
+);
 int32_t rmtdesk_secret_protect(const uint8_t* plain, uint32_t plain_len, uint8_t** out_cipher, uint32_t* out_len);
 int32_t rmtdesk_secret_unprotect(const uint8_t* cipher, uint32_t cipher_len, uint8_t** out_plain, uint32_t* out_len);
 void rmtdesk_free(void* ptr);
