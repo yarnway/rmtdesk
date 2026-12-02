@@ -47,6 +47,10 @@ pub struct AppConfig {
     pub permanent_code_auto_accept: bool,
     #[serde(default, alias = "unattended_secret_blob")]
     pub permanent_code_blob: Option<Vec<u8>>,
+    #[serde(default = "default_win_w")]
+    pub window_width: f32,
+    #[serde(default = "default_win_h")]
+    pub window_height: f32,
     #[serde(default)]
     pub recent_devices: Vec<SavedDevice>,
 }
@@ -57,6 +61,14 @@ fn default_true() -> bool {
 
 fn default_port() -> u16 {
     DEFAULT_SERVER_PORT
+}
+
+fn default_win_w() -> f32 {
+    1040.0
+}
+
+fn default_win_h() -> f32 {
+    660.0
 }
 
 impl Default for AppConfig {
@@ -77,12 +89,27 @@ impl Default for AppConfig {
             permanent_code_enabled: false,
             permanent_code_auto_accept: true,
             permanent_code_blob: None,
+            window_width: default_win_w(),
+            window_height: default_win_h(),
             recent_devices: Vec::new(),
         }
     }
 }
 
 impl AppConfig {
+    pub fn clamped_window_size(&self) -> [f32; 2] {
+        let w = if self.window_width.is_finite() {
+            self.window_width.clamp(460.0, 3840.0)
+        } else {
+            default_win_w()
+        };
+        let h = if self.window_height.is_finite() {
+            self.window_height.clamp(360.0, 2160.0)
+        } else {
+            default_win_h()
+        };
+        [w, h]
+    }
     pub fn default_data_dir() -> PathBuf {
         let base = local_appdata_dir()
             .unwrap_or_else(|| PathBuf::from("."))

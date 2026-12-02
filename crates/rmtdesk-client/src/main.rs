@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod icon;
+mod theme;
 mod updater;
 mod viewer_input;
 
@@ -191,13 +192,17 @@ fn main() -> eframe::Result<()> {
     let _rt_guard = rt.enter();
     let rt_handle = rt.handle().clone();
 
+    let initial_size = cfg.clamped_window_size();
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("RMTDesk")
             .with_title("RMTDesk")
             .with_icon(Arc::new(icon::build_app_icon()))
-            .with_inner_size([1060.0, 680.0])
-            .with_min_inner_size([840.0, 560.0]),
+            .with_resizable(true)
+            .with_minimize_button(true)
+            .with_maximize_button(true)
+            .with_inner_size(initial_size)
+            .with_min_inner_size([460.0, 360.0]),
         ..Default::default()
     };
 
