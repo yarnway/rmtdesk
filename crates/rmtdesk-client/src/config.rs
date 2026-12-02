@@ -30,6 +30,8 @@ pub struct AppConfig {
     pub auto_clipboard: bool,
     #[serde(default = "default_true")]
     pub share_audio_default: bool,
+    #[serde(default)]
+    pub default_host_monitor: u32,
     pub dark_mode: bool,
     pub unattended_enabled: bool,
     pub unattended_secret_blob: Option<Vec<u8>>,
@@ -52,6 +54,7 @@ impl Default for AppConfig {
             cross_os_shortcut_swap: true,
             auto_clipboard: true,
             share_audio_default: true,
+            default_host_monitor: 0,
             dark_mode: true,
             unattended_enabled: false,
             unattended_secret_blob: None,
@@ -62,9 +65,20 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn default_data_dir() -> PathBuf {
-        local_appdata_dir()
+        let base = local_appdata_dir()
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("RMTDesk")
+            .join("RMTDesk");
+        let data_dir = base.join("data");
+        // Seamless migration from v0.5.0 where identity.bin/config.json lived beside executables in RMTDesk\
+        let _ = fs::create_dir_all(&data_dir);
+        for fname in ["identity.bin", "config.json"] {
+            let legacy = base.join(fname);
+            let target = data_dir.join(fname);
+            if legacy.is_file() && !target.exists() && fs::copy(&legacy, &target).is_ok() {
+                let _ = fs::remove_file(&legacy);
+            }
+        }
+        data_dir
     }
 
     pub fn load(data_dir: &Path) -> Self {

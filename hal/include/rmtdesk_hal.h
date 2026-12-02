@@ -23,6 +23,8 @@ extern "C" {
 #define RMTDESK_CAP_GDI            2
 #define RMTDESK_CAP_SCREENCAPTURE  3
 
+#define RMTDESK_MONITOR_ALL        0xFFFFFFFFu
+
 /* Shortcut IDs */
 #define RMTDESK_SHORTCUT_ESCAPE         1
 #define RMTDESK_SHORTCUT_ALT_TAB        2
@@ -66,9 +68,6 @@ int32_t rmtdesk_capture_frame(
 );
 
 /* --- Hardware/Low-Latency H.264 Codec (Windows: MF Async HW/SW, macOS: VideoToolbox) --- */
-int32_t rmtdesk_media_init(void);
-void rmtdesk_media_shutdown(void);
-
 typedef struct RmtdeskH264Encoder RmtdeskH264Encoder;
 typedef struct RmtdeskH264Decoder RmtdeskH264Decoder;
 
@@ -76,7 +75,6 @@ RmtdeskH264Encoder* rmtdesk_h264_encoder_create(uint32_t width, uint32_t height,
 void rmtdesk_h264_encoder_destroy(RmtdeskH264Encoder* enc);
 int32_t rmtdesk_h264_encoder_is_hardware(const RmtdeskH264Encoder* enc);
 int32_t rmtdesk_h264_encoder_name(const RmtdeskH264Encoder* enc, char* buf, uint32_t cap);
-int32_t rmtdesk_h264_encoder_force_keyframe(RmtdeskH264Encoder* enc);
 int32_t rmtdesk_h264_encoder_set_bitrate(RmtdeskH264Encoder* enc, uint32_t bitrate_bps);
 int32_t rmtdesk_h264_encoder_encode_bgra(
     RmtdeskH264Encoder* enc,
@@ -144,6 +142,9 @@ int32_t rmtdesk_input_shortcut(RmtdeskInputState* st, uint32_t shortcut_id);
 void rmtdesk_init_dpi_awareness(void);
 void* rmtdesk_single_instance_acquire(const char* mutex_name);
 void rmtdesk_single_instance_release(void* handle);
+int32_t rmtdesk_activate_existing_window(const char* title_substring);
+void rmtdesk_show_error_dialog(const char* title_utf8, const char* message_utf8);
+int32_t rmtdesk_pick_file_utf8(char* out_path, uint32_t cap);
 int32_t rmtdesk_secret_protect(const uint8_t* plain, uint32_t plain_len, uint8_t** out_cipher, uint32_t* out_len);
 int32_t rmtdesk_secret_unprotect(const uint8_t* cipher, uint32_t cipher_len, uint8_t** out_plain, uint32_t* out_len);
 void rmtdesk_free(void* ptr);

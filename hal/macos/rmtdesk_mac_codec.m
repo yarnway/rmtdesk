@@ -6,9 +6,6 @@
 #include <string.h>
 #include "rmtdesk_hal.h"
 
-int32_t rmtdesk_media_init(void) { return RMTDESK_OK; }
-void rmtdesk_media_shutdown(void) {}
-
 struct RmtdeskH264Encoder {
     VTCompressionSessionRef session;
     uint32_t width;
@@ -128,12 +125,6 @@ int32_t rmtdesk_h264_encoder_is_hardware(const RmtdeskH264Encoder* enc) {
 int32_t rmtdesk_h264_encoder_name(const RmtdeskH264Encoder* enc, char* buf, uint32_t cap) {
     if (!enc || !buf || cap == 0) return RMTDESK_ERR_INVALID_ARG;
     snprintf(buf, cap, "Apple VideoToolbox H.264");
-    return RMTDESK_OK;
-}
-
-int32_t rmtdesk_h264_encoder_force_keyframe(RmtdeskH264Encoder* enc) {
-    if (!enc) return RMTDESK_ERR_INVALID_ARG;
-    enc->force_next_key = 1;
     return RMTDESK_OK;
 }
 

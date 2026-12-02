@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tracing::{debug, info, warn};
 
 use rmtdesk_proto::identity::DeviceId;
+use rmtdesk_proto::now_ms;
 use rmtdesk_proto::signaling::{
     decode_udp_probe, encode_udp_probe, ClientToServer, OsKind, ServerToClient,
     TransportPreference, UdpProbePacket,
@@ -18,13 +19,7 @@ use rmtdesk_proto::signaling::{
 use crate::NetError;
 
 const MAX_SIGNALING_MSG: usize = 256 * 1024;
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+type PendingPairMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<PairGrant, NetError>>>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignalingStatus {
@@ -371,8 +366,7 @@ async fn run_signaling_loop(
             public_udp_addr: public_udp,
         });
 
-        let pending_pairs: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<PairGrant, NetError>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending_pairs: PendingPairMap = Arc::new(Mutex::new(HashMap::new()));
         let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
         let mut shutdown_requested = false;
 

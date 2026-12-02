@@ -38,20 +38,15 @@ impl OsKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransportPreference {
     /// Tier-1 Direct UDP P2P -> Tier-2 UDP Relay -> Tier-3 TCP Relay
+    #[default]
     AutoDirectFirst,
     /// Skip P2P punch, use zero-HoL UDP Relay -> TCP Relay
     UdpRelayFirst,
     /// Force TCP Relay directly (for strict corporate firewalls)
     TcpRelayOnly,
-}
-
-impl Default for TransportPreference {
-    fn default() -> Self {
-        Self::AutoDirectFirst
-    }
 }
 
 impl TransportPreference {
@@ -86,8 +81,6 @@ pub enum SignalingErrorCode {
     PeerOffline,
     InvalidTarget,
     Unauthorized,
-    SessionNotFound,
-    ServerBusy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -5,10 +5,19 @@ pub mod invite;
 pub mod session;
 pub mod signaling;
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use thiserror::Error;
 
-pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_FRAME_LEN: usize = 8 * 1024 * 1024; // 8 MiB max single wire message
+
+/// Current Unix epoch timestamp in milliseconds.
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 #[derive(Debug, Error)]
 pub enum ProtoError {

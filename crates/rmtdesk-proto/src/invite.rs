@@ -196,15 +196,6 @@ impl InviteManager {
         self.unattended_password.is_some()
     }
 
-    pub fn can_accept_any(&mut self) -> bool {
-        self.active().is_some() || self.unattended_password.is_some()
-    }
-
-    pub fn is_rate_limited(&mut self) -> bool {
-        self.prune_failures();
-        self.failures.len() >= RATE_LIMIT_MAX_FAILURES
-    }
-
     fn prune_failures(&mut self) {
         let now = Instant::now();
         self.failures

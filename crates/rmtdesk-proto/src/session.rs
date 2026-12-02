@@ -3,18 +3,16 @@ use serde::{Deserialize, Serialize};
 use crate::identity::DeviceId;
 use crate::signaling::OsKind;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Special monitor index representing the combined panoramic virtual desktop across all displays.
+pub const ALL_MONITORS_INDEX: u32 = u32::MAX;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QualityPreset {
     Fast,     // 1280x720 @ 30fps, 2.5 Mbps
+    #[default]
     Balanced, // 1920x1080 @ 60fps, 12 Mbps
     Detail,   // 2560x1440 @ 60fps, 24 Mbps
     Ultra,    // 3840x2160 @ 60fps, 45 Mbps
-}
-
-impl Default for QualityPreset {
-    fn default() -> Self {
-        Self::Balanced
-    }
 }
 
 impl QualityPreset {
@@ -221,6 +219,7 @@ pub enum SessionMsg {
         ok: bool,
     },
     SwitchMonitor(u32),
+    RefreshMonitors,
     MonitorSwitched {
         monitor_index: u32,
         monitors: Vec<MonitorInfo>,

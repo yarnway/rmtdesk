@@ -1,8 +1,6 @@
-#![allow(dead_code)]
 use std::ffi::{c_char, c_void};
 
 pub const RMTDESK_CAP_DXGI: i32 = 1;
-pub const RMTDESK_CAP_GDI: i32 = 2;
 pub const RMTDESK_CAP_SCREENCAPTURE: i32 = 3;
 
 pub const RMTDESK_SHORTCUT_ESCAPE: u32 = 1;
@@ -84,9 +82,6 @@ extern "C" {
         out_stride: *mut u32,
     ) -> i32;
 
-    pub fn rmtdesk_media_init() -> i32;
-    pub fn rmtdesk_media_shutdown();
-
     pub fn rmtdesk_h264_encoder_create(
         width: u32,
         height: u32,
@@ -100,7 +95,6 @@ extern "C" {
         buf: *mut c_char,
         cap: u32,
     ) -> i32;
-    pub fn rmtdesk_h264_encoder_force_keyframe(enc: *mut RmtdeskH264Encoder) -> i32;
     pub fn rmtdesk_h264_encoder_set_bitrate(enc: *mut RmtdeskH264Encoder, bitrate_bps: u32) -> i32;
     pub fn rmtdesk_h264_encoder_encode_bgra(
         enc: *mut RmtdeskH264Encoder,
@@ -165,6 +159,9 @@ extern "C" {
     pub fn rmtdesk_init_dpi_awareness();
     pub fn rmtdesk_single_instance_acquire(mutex_name: *const c_char) -> *mut c_void;
     pub fn rmtdesk_single_instance_release(handle: *mut c_void);
+    pub fn rmtdesk_activate_existing_window(title_substring: *const c_char) -> i32;
+    pub fn rmtdesk_show_error_dialog(title_utf8: *const c_char, message_utf8: *const c_char);
+    pub fn rmtdesk_pick_file_utf8(out_path: *mut c_char, cap: u32) -> i32;
     pub fn rmtdesk_secret_protect(
         plain: *const u8,
         plain_len: u32,

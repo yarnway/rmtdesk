@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <commdlg.h>
 #include <wincrypt.h>
 #include <shlobj.h>
 #include <stdlib.h>
@@ -45,6 +46,75 @@ void rmtdesk_single_instance_release(void* handle) {
         ReleaseMutex((HANDLE)handle);
         CloseHandle((HANDLE)handle);
     }
+}
+
+typedef struct ActivateWinCtx {
+    wchar_t needle[128];
+    DWORD self_pid;
+    int32_t found;
+} ActivateWinCtx;
+
+static BOOL CALLBACK enum_activate_proc(HWND hwnd, LPARAM lparam) {
+    ActivateWinCtx* ctx = (ActivateWinCtx*)lparam;
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == ctx->self_pid) return TRUE;
+    wchar_t title[256];
+    if (GetWindowTextW(hwnd, title, 256) <= 0) return TRUE;
+    if (wcsstr(title, ctx->needle) != NULL) {
+        if (IsIconic(hwnd)) {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        SetForegroundWindow(hwnd);
+        ctx->found = 1;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+int32_t rmtdesk_activate_existing_window(const char* title_substring) {
+    if (!title_substring || !title_substring[0]) return 0;
+    ActivateWinCtx ctx;
+    ZeroMemory(&ctx, sizeof(ctx));
+    ctx.self_pid = GetCurrentProcessId();
+    if (MultiByteToWideChar(CP_UTF8, 0, title_substring, -1, ctx.needle, 128) <= 0) return 0;
+    EnumWindows(enum_activate_proc, (LPARAM)&ctx);
+    return ctx.found;
+}
+
+void rmtdesk_show_error_dialog(const char* title_utf8, const char* message_utf8) {
+    wchar_t wtitle[128] = L"RMTDesk";
+    wchar_t wmsg[1024] = L"RMTDesk encountered an error.";
+    if (title_utf8 && title_utf8[0]) {
+        MultiByteToWideChar(CP_UTF8, 0, title_utf8, -1, wtitle, 128);
+    }
+    if (message_utf8 && message_utf8[0]) {
+        MultiByteToWideChar(CP_UTF8, 0, message_utf8, -1, wmsg, 1024);
+    }
+    MessageBoxW(NULL, wmsg, wtitle, MB_OK | MB_ICONERROR | MB_TOPMOST);
+}
+
+int32_t rmtdesk_pick_file_utf8(char* out_path, uint32_t cap) {
+    if (!out_path || cap == 0) return RMTDESK_ERR_INVALID_ARG;
+    wchar_t wbuf[1024];
+    wbuf[0] = L'\0';
+    OPENFILENAMEW ofn;
+    ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.lpstrFile = wbuf;
+    ofn.nMaxFile = 1024;
+    ofn.lpstrFilter = L"All Files (*.*)\0*.*\0";
+    ofn.nFilterIndex = 1;
+    ofn.lpstrTitle = L"选择要发送给远端设备的文件";
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) {
+        return RMTDESK_ERR_NO_FRAME;
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, out_path, (int)cap, NULL, NULL);
+    return (n > 1) ? RMTDESK_OK : RMTDESK_ERR_PLATFORM;
 }
 
 int32_t rmtdesk_secret_protect(const uint8_t* plain, uint32_t plain_len, uint8_t** out_cipher, uint32_t* out_len) {

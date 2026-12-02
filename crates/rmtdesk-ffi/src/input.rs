@@ -33,10 +33,6 @@ impl InputInjector {
         }
     }
 
-    pub fn release_all(&mut self) {
-        unsafe { sys::rmtdesk_input_release_all(self.raw) };
-    }
-
     pub fn apply(&mut self, event: &InputEvent) -> Result<(), FfiError> {
         let rc = unsafe {
             match *event {

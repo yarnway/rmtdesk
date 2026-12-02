@@ -39,6 +39,35 @@ void rmtdesk_single_instance_release(void* handle) {
     free(handle);
 }
 
+int32_t rmtdesk_activate_existing_window(const char* title_substring) {
+    (void)title_substring;
+    return 0;
+}
+
+void rmtdesk_show_error_dialog(const char* title_utf8, const char* message_utf8) {
+    @autoreleasepool {
+        NSAlert* alert = [[NSAlert alloc] init];
+        alert.messageText = title_utf8 ? [NSString stringWithUTF8String:title_utf8] : @"RMTDesk";
+        alert.informativeText = message_utf8 ? [NSString stringWithUTF8String:message_utf8] : @"Unexpected error";
+        [alert runModal];
+    }
+}
+
+int32_t rmtdesk_pick_file_utf8(char* out_path, uint32_t cap) {
+    if (!out_path || cap == 0) return RMTDESK_ERR_INVALID_ARG;
+    @autoreleasepool {
+        NSOpenPanel* panel = [NSOpenPanel openPanel];
+        panel.canChooseFiles = YES;
+        panel.canChooseDirectories = NO;
+        panel.allowsMultipleSelection = NO;
+        if ([panel runModal] != NSModalResponseOK || !panel.URL) return RMTDESK_ERR_NO_FRAME;
+        const char* p = [panel.URL.path UTF8String];
+        if (!p || strlen(p) + 1 > cap) return RMTDESK_ERR_PLATFORM;
+        strcpy(out_path, p);
+        return RMTDESK_OK;
+    }
+}
+
 /* On macOS, protect device identity secret via Keychain-backed wrapping or fallback */
 int32_t rmtdesk_secret_protect(const uint8_t* plain, uint32_t plain_len, uint8_t** out_cipher, uint32_t* out_len) {
     if (!plain || plain_len == 0 || !out_cipher || !out_len) return RMTDESK_ERR_INVALID_ARG;

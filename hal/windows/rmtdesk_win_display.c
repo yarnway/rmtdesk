@@ -10,6 +10,25 @@ typedef struct EnumCtx {
     uint32_t count;
 } EnumCtx;
 
+static void resolve_friendly_monitor_name(const wchar_t* device_name, uint32_t index, char* out_utf8, size_t out_cap) {
+    DISPLAY_DEVICEW dd;
+    ZeroMemory(&dd, sizeof(dd));
+    dd.cb = sizeof(dd);
+    if (EnumDisplayDevicesW(device_name, 0, &dd, 0) && dd.DeviceString[0] != L'\0') {
+        int n = WideCharToMultiByte(CP_UTF8, 0, dd.DeviceString, -1, out_utf8, (int)out_cap, NULL, NULL);
+        if (n > 1) return;
+    }
+
+    const wchar_t* short_dev = device_name;
+    if (wcsncmp(device_name, L"\\\\.\\", 4) == 0) {
+        short_dev = device_name + 4;
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, short_dev, -1, out_utf8, (int)out_cap, NULL, NULL);
+    if (n <= 1) {
+        snprintf(out_utf8, out_cap, "显示器 %u", index + 1);
+    }
+}
+
 static BOOL CALLBACK enum_monitor_proc(HMONITOR hmon, HDC hdc, LPRECT rect, LPARAM lparam) {
     (void)hdc;
     (void)rect;
@@ -34,10 +53,7 @@ static BOOL CALLBACK enum_monitor_proc(HMONITOR hmon, HDC hdc, LPRECT rect, LPAR
     out->height = (uint32_t)(mi.rcMonitor.bottom - mi.rcMonitor.top);
     out->is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) ? 1 : 0;
 
-    int n = WideCharToMultiByte(CP_UTF8, 0, mi.szDevice, -1, out->name, (int)sizeof(out->name), NULL, NULL);
-    if (n <= 0) {
-        snprintf(out->name, sizeof(out->name), "Monitor-%u", out->index + 1);
-    }
+    resolve_friendly_monitor_name(mi.szDevice, out->index, out->name, sizeof(out->name));
 
     ctx->count++;
     return TRUE;
@@ -55,12 +71,23 @@ int32_t rmtdesk_enum_monitors(RmtdeskMonitorInfo* out_list, uint32_t max_count, 
 
     EnumDisplayMonitors(NULL, NULL, enum_monitor_proc, (LPARAM)&ctx);
 
+    /* Place Primary monitor at index 0, then sort secondary monitors spatially left-to-right, top-to-bottom. */
     for (uint32_t i = 1; i < ctx.count; i++) {
         if (ctx.list[i].is_primary) {
             RmtdeskMonitorInfo tmp = ctx.list[0];
             ctx.list[0] = ctx.list[i];
             ctx.list[i] = tmp;
             break;
+        }
+    }
+    for (uint32_t i = 1; i < ctx.count; i++) {
+        for (uint32_t j = i + 1; j < ctx.count; j++) {
+            if (ctx.list[j].left < ctx.list[i].left ||
+                (ctx.list[j].left == ctx.list[i].left && ctx.list[j].top < ctx.list[i].top)) {
+                RmtdeskMonitorInfo tmp = ctx.list[i];
+                ctx.list[i] = ctx.list[j];
+                ctx.list[j] = tmp;
+            }
         }
     }
     for (uint32_t i = 0; i < ctx.count; i++) {
@@ -78,7 +105,7 @@ int32_t rmtdesk_enum_monitors(RmtdeskMonitorInfo* out_list, uint32_t max_count, 
         out->width = (uint32_t)(w > 0 ? w : 1280);
         out->height = (uint32_t)(h > 0 ? h : 720);
         out->is_primary = 1;
-        snprintf(out->name, sizeof(out->name), "Primary");
+        snprintf(out->name, sizeof(out->name), "Primary Display");
         ctx.count = 1;
     }
 

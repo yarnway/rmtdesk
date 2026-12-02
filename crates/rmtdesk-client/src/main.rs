@@ -2,8 +2,10 @@
 
 mod app;
 mod config;
+mod icon;
 mod viewer_input;
 
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,7 +17,10 @@ use tracing_subscriber::EnvFilter;
 
 use rmtdesk_ffi::audio::{AudioCapturer, AudioPlayer};
 use rmtdesk_ffi::codec::{H264Decoder, H264Encoder};
-use rmtdesk_ffi::platform::{enum_monitors, init_dpi_awareness, SingleInstanceGuard};
+use rmtdesk_ffi::platform::{
+    activate_existing_window, enum_monitors, init_dpi_awareness, show_error_dialog,
+    SingleInstanceGuard,
+};
 use rmtdesk_net::file_transfer::{compute_file_sha256, TransferStatus};
 use rmtdesk_net::session_mgr::{
     run_host_session, start_viewer_session, AudioSource, CaptureSource, HostControlCmd, HostEvent,
@@ -96,6 +101,27 @@ fn attach_parent_console_if_cli() {
     }
 }
 
+fn install_panic_hook(data_dir: PathBuf) {
+    let crash_path = data_dir.join("crash.log");
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = format!(
+            "RMTDesk v{} 遇到未预期错误:\n{}\n\n详细日志已写入:\n{}",
+            env!("CARGO_PKG_VERSION"),
+            info,
+            crash_path.display()
+        );
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&crash_path)
+        {
+            let _ = writeln!(f, "=== CRASH ({:?}) ===\n{info}\n", std::time::SystemTime::now());
+        }
+        eprintln!("{msg}");
+        show_error_dialog("RMTDesk 运行异常", &msg);
+    }));
+}
+
 fn main() -> eframe::Result<()> {
     #[cfg(windows)]
     attach_parent_console_if_cli();
@@ -103,6 +129,7 @@ fn main() -> eframe::Result<()> {
 
     let args = Args::parse();
     let data_dir = args.data_dir.unwrap_or_else(AppConfig::default_data_dir);
+    let _ = std::fs::create_dir_all(&data_dir);
 
     if args.print_identity {
         let id = load_or_create_identity(&data_dir);
@@ -115,17 +142,20 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    tracing_subscriber::fmt()
+    install_panic_hook(data_dir.clone());
+
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
-        .init();
+        .try_init();
 
     let _instance_guard = if !args.allow_multiple {
         match SingleInstanceGuard::acquire(r"Local\RMTDesk.Client") {
             Some(g) => Some(g),
             None => {
-                eprintln!("RMTDesk 客户端已在运行中。如需双开测试请附加 --allow-multiple 参数。");
+                // Bring the already-running RMTDesk window smoothly to the foreground!
+                let _ = activate_existing_window("RMTDesk");
                 return Ok(());
             }
         }
@@ -146,10 +176,7 @@ fn main() -> eframe::Result<()> {
 
     let identity = Arc::new(load_or_create_identity(&data_dir));
     let capture_source = if args.synthetic_capture {
-        CaptureSource::Synthetic {
-            width: 1280,
-            height: 720,
-        }
+        CaptureSource::SyntheticDual
     } else {
         CaptureSource::Native
     };
@@ -158,18 +185,23 @@ fn main() -> eframe::Result<()> {
         .enable_all()
         .build()
         .expect("build tokio runtime");
+    // CRITICAL: Keep Tokio runtime context entered on the GUI thread for the entire lifetime of eframe
+    // so SignalingClient::connect / start_viewer_session / tokio::spawn never panic with "no reactor running"!
+    let _rt_guard = rt.enter();
     let rt_handle = rt.handle().clone();
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("RMTDesk · 原生远程桌面 v0.5")
-            .with_inner_size([1080.0, 690.0])
-            .with_min_inner_size([820.0, 560.0]),
+            .with_app_id("RMTDesk")
+            .with_title(format!("RMTDesk · 跨平台原生远程桌面 v{}", env!("CARGO_PKG_VERSION")))
+            .with_icon(Arc::new(icon::build_app_icon()))
+            .with_inner_size([1120.0, 720.0])
+            .with_min_inner_size([860.0, 580.0]),
         ..Default::default()
     };
 
-    eframe::run_native(
-        "RMTDesk · 原生远程桌面 v0.5",
+    let res = eframe::run_native(
+        "RMTDesk",
         native_options,
         Box::new(move |cc| {
             Ok(Box::new(RmtDeskApp::new(
@@ -181,7 +213,18 @@ fn main() -> eframe::Result<()> {
                 capture_source,
             )))
         }),
-    )
+    );
+
+    drop(_rt_guard);
+    rt.shutdown_timeout(Duration::from_millis(300));
+
+    if let Err(ref e) = res {
+        let msg = format!(
+            "RMTDesk 图形界面初始化失败:\n{e}\n\n请确认系统显卡驱动支持 OpenGL 2.0+ 或联系开发者反馈日志。"
+        );
+        show_error_dialog("RMTDesk 启动失败", &msg);
+    }
+    res
 }
 
 fn bench_codec(w: u32, h: u32, fps: u32, bitrate: u32, frames: usize) {
@@ -233,7 +276,10 @@ fn bench_codec(w: u32, h: u32, fps: u32, bitrate: u32, frames: usize) {
 }
 
 fn run_real_machine_benchmark() {
-    println!("=== RMTDesk v0.5.0 Real-Machine Hardware & E2E Benchmark ===");
+    println!(
+        "=== RMTDesk v{} Real-Machine Hardware & E2E Benchmark ===",
+        env!("CARGO_PKG_VERSION")
+    );
     let mons = enum_monitors();
     println!("1. Displays detected: {}", mons.len());
     for m in &mons {

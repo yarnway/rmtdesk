@@ -10,17 +10,21 @@ use egui::{
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::{mpsc, Mutex};
 
-use rmtdesk_ffi::platform::{clipboard_get_text, clipboard_set_text};
+use rmtdesk_ffi::platform::{
+    clipboard_get_text, clipboard_set_text, enum_monitors, pick_file_to_send,
+};
 use rmtdesk_net::file_transfer::{default_receive_dir, FileTransferProgress, TransferStatus};
 use rmtdesk_net::session_mgr::{
-    run_host_session, start_viewer_session, AudioSource, CaptureSource, DecodedVideoFrame,
-    HostConsentDecision, HostConsentRequest, HostControlCmd, HostEvent, HostSessionConfig,
-    HostSessionStats, ViewerCmd, ViewerHandle, ViewerPhase, ViewerStats,
+    run_host_session, start_viewer_session, AudioSource, CaptureSource, HostConsentDecision,
+    HostConsentRequest, HostControlCmd, HostEvent, HostSessionConfig, HostSessionStats, ViewerCmd,
+    ViewerHandle, ViewerPhase, ViewerStats,
 };
 use rmtdesk_net::signaling_client::{IncomingPairInfo, SignalingClient, SignalingStatus};
 use rmtdesk_proto::identity::{DeviceId, DeviceIdentity};
 use rmtdesk_proto::invite::{format_invite_text, parse_invite_text, InviteManager, INVITE_TTL};
-use rmtdesk_proto::session::{InputEvent, MouseMode, QualityPreset, ShortcutKind};
+use rmtdesk_proto::session::{
+    InputEvent, MonitorInfo, MouseMode, QualityPreset, ShortcutKind, ALL_MONITORS_INDEX,
+};
 use rmtdesk_proto::signaling::{ActiveTransportKind, OsKind, TransportPreference};
 use rmtdesk_server::{start_server, RunningServer, ServerConfig};
 
@@ -68,12 +72,18 @@ pub struct RmtDeskApp {
     last_frame_seq: u32,
     input_tracker: ViewerInputTracker,
     pill_expanded: bool,
+    monitor_popover_open: bool,
     is_fullscreen: bool,
     video_fit_window: bool,
     audio_muted: bool,
     audio_volume: f32,
     latest_transfer: Option<FileTransferProgress>,
     transfer_dismissed_id: u64,
+
+    // Multi-monitor & Window close lifecycle state
+    local_monitors: Vec<MonitorInfo>,
+    close_confirm_open: bool,
+    allow_close_now: bool,
 
     // UI Form state
     nav_tab: NavTab,
@@ -116,12 +126,14 @@ impl RmtDeskApp {
             }
         }
 
+        let _rt_guard = rt.enter();
         let token = non_empty_opt(&config.server_token);
         let (sig, incoming_rx) =
             SignalingClient::connect(config.server_addr.clone(), token, identity.device_id());
 
         let mut input_tracker = ViewerInputTracker::default();
         input_tracker.cross_os_swap = config.cross_os_shortcut_swap;
+        let local_monitors = enum_monitors();
 
         Self {
             rt,
@@ -149,12 +161,16 @@ impl RmtDeskApp {
             last_frame_seq: 0,
             input_tracker,
             pill_expanded: false,
+            monitor_popover_open: false,
             is_fullscreen: false,
             video_fit_window: true,
             audio_muted: false,
             audio_volume: 1.0,
             latest_transfer: None,
             transfer_dismissed_id: 0,
+            local_monitors,
+            close_confirm_open: false,
+            allow_close_now: false,
             nav_tab: NavTab::Remote,
             target_id_input: String::new(),
             code_input: String::new(),
@@ -168,7 +184,93 @@ impl RmtDeskApp {
         self.notice_banner = Some((msg.into(), is_error));
     }
 
+    fn refresh_local_monitors(&mut self) {
+        self.local_monitors = enum_monitors();
+        if self.config.default_host_monitor != ALL_MONITORS_INDEX
+            && (self.config.default_host_monitor as usize) >= self.local_monitors.len()
+        {
+            self.config.default_host_monitor = 0;
+        }
+    }
+
+    fn start_embedded_server_now(&mut self) {
+        if self.embedded_server.is_some() {
+            return;
+        }
+        let port = self.config.embedded_server_port;
+        match start_embedded_server_blocking(&self.rt, port, &self.config.server_token) {
+            Ok(srv) => {
+                let addr = format!("127.0.0.1:{}", srv.tcp_addr.port());
+                self.embedded_server = Some(srv);
+                self.config.embedded_server_enabled = true;
+                self.config.server_addr = addr.clone();
+                self.server_addr_input = addr;
+                self.config.save(&self.data_dir);
+                self.reconnect_signaling();
+                self.set_notice(
+                    format!(
+                        "本机信令与中继服务已启动（局域网地址 {}:{}）",
+                        self.lan_ip_hint, port
+                    ),
+                    false,
+                );
+            }
+            Err(e) => {
+                self.set_notice(format!("启动本机服务失败：{e}"), true);
+            }
+        }
+    }
+
+    fn disconnect_viewer_now(&mut self, ctx: &egui::Context, notice: Option<String>) {
+        if let Some(v) = self.viewer.take() {
+            let _ = v.cmd_tx.try_send(ViewerCmd::Disconnect);
+        }
+        self.viewer_phase = None;
+        self.video_texture = None;
+        self.last_frame_seq = 0;
+        self.latest_transfer = None;
+        self.pill_expanded = false;
+        self.monitor_popover_open = false;
+        self.input_tracker.release_focus();
+        if self.is_fullscreen {
+            self.is_fullscreen = false;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        }
+        if let Some(msg) = notice {
+            self.set_notice(msg, false);
+        }
+    }
+
+    fn stop_host_now(&mut self, reason: &str) {
+        if let Some(pending) = self.pending_consent.take() {
+            let _ = pending.req.decision_tx.send(HostConsentDecision {
+                approved: false,
+                allow_control: false,
+                allow_audio: false,
+                monitor_index: 0,
+            });
+        }
+        if let Some(tx) = self.host_ctrl_tx.take() {
+            let _ = tx.try_send(HostControlCmd::Stop(reason.to_string()));
+        }
+        self.host_event_rx = None;
+        self.active_host_stats = None;
+    }
+
+    fn shutdown_all(&mut self) {
+        if let Some(v) = self.viewer.take() {
+            let _ = v.cmd_tx.try_send(ViewerCmd::Disconnect);
+        }
+        self.stop_host_now("应用已关闭，共享自动结束");
+        self.signaling.shutdown();
+        if let Some(mut srv) = self.embedded_server.take() {
+            srv.shutdown();
+        }
+        self.config.save(&self.data_dir);
+    }
+
     fn reconnect_signaling(&mut self) {
+        let _rt_guard = self.rt.enter();
         self.signaling.shutdown();
         let token = non_empty_opt(&self.config.server_token);
         let (sig, incoming_rx) = SignalingClient::connect(
@@ -217,14 +319,22 @@ impl RmtDeskApp {
             }
         }
         let share_audio_def = self.config.share_audio_default;
+        let def_monitor = self.config.default_host_monitor;
         for ev in host_events {
             match ev {
                 HostEvent::IncomingConsent(req) => {
+                    let initial_mon = if def_monitor == ALL_MONITORS_INDEX && req.monitors.len() > 1 {
+                        ALL_MONITORS_INDEX
+                    } else if (def_monitor as usize) < req.monitors.len() {
+                        def_monitor
+                    } else {
+                        0
+                    };
                     self.pending_consent = Some(PendingConsentUi {
                         req,
                         allow_control: true,
                         allow_audio: share_audio_def,
-                        selected_monitor: 0,
+                        selected_monitor: initial_mon,
                     });
                     self.nav_tab = NavTab::Remote;
                 }
@@ -253,46 +363,52 @@ impl RmtDeskApp {
             self.host_ctrl_tx = None;
         }
 
-        // 3. Poll Viewer phase, transfer progress & latest decoded RGBA frame
+        // 3. Poll Viewer phase, transfer progress & latest decoded RGBA frame (change-driven to avoid 125Hz idle clones)
         let mut viewer_ended_msg = None;
         let mut new_recent: Option<(DeviceId, String, OsKind)> = None;
         if let Some(ref mut v) = self.viewer {
-            let phase = v.phase_rx.borrow().clone();
-            match &phase {
-                ViewerPhase::Streaming(st) => {
-                    if !matches!(self.viewer_phase, Some(ViewerPhase::Streaming(_))) {
-                        new_recent = Some((st.target_id, st.host_name.clone(), st.host_os));
+            if v.phase_rx.has_changed().unwrap_or(false) || self.viewer_phase.is_none() {
+                let phase = v.phase_rx.borrow_and_update().clone();
+                match &phase {
+                    ViewerPhase::Streaming(st) => {
+                        if !matches!(self.viewer_phase, Some(ViewerPhase::Streaming(_))) {
+                            new_recent = Some((st.target_id, st.host_name.clone(), st.host_os));
+                        }
+                    }
+                    ViewerPhase::Ended(msg) => {
+                        viewer_ended_msg = Some(msg.clone());
+                    }
+                    _ => {}
+                }
+                self.viewer_phase = Some(phase);
+            }
+
+            if v.transfer_rx.has_changed().unwrap_or(false) {
+                if let Some(prog) = v.transfer_rx.borrow_and_update().clone() {
+                    if prog.transfer_id != self.transfer_dismissed_id {
+                        self.latest_transfer = Some(prog);
                     }
                 }
-                ViewerPhase::Ended(msg) => {
-                    viewer_ended_msg = Some(msg.clone());
-                }
-                _ => {}
-            }
-            self.viewer_phase = Some(phase);
-
-            if let Some(prog) = v.transfer_rx.borrow().clone() {
-                if prog.transfer_id != self.transfer_dismissed_id {
-                    self.latest_transfer = Some(prog);
-                }
             }
 
-            let maybe_frame: Option<DecodedVideoFrame> = v.frame_rx.borrow().clone();
-            if let Some(frame) = maybe_frame {
-                if frame.seq != self.last_frame_seq && frame.width > 0 && frame.height > 0 {
-                    self.last_frame_seq = frame.seq;
-                    let img = ColorImage::from_rgba_unmultiplied(
-                        [frame.width as usize, frame.height as usize],
-                        &frame.rgba,
-                    );
-                    if let Some(ref mut tex) = self.video_texture {
-                        tex.set(img, TextureOptions::LINEAR);
-                    } else {
-                        self.video_texture = Some(ctx.load_texture(
-                            "remote_desktop_frame",
-                            img,
-                            TextureOptions::LINEAR,
-                        ));
+            if v.frame_rx.has_changed().unwrap_or(false) {
+                let frame_ref = v.frame_rx.borrow_and_update();
+                if let Some(ref frame) = *frame_ref {
+                    if frame.seq != self.last_frame_seq && frame.width > 0 && frame.height > 0 {
+                        self.last_frame_seq = frame.seq;
+                        let img = ColorImage::from_rgba_unmultiplied(
+                            [frame.width as usize, frame.height as usize],
+                            &frame.rgba,
+                        );
+                        if let Some(ref mut tex) = self.video_texture {
+                            tex.set(img, TextureOptions::LINEAR);
+                        } else {
+                            self.video_texture = Some(ctx.load_texture(
+                                "remote_desktop_frame",
+                                img,
+                                TextureOptions::LINEAR,
+                            ));
+                        }
                     }
                 }
             }
@@ -304,17 +420,7 @@ impl RmtDeskApp {
         }
 
         if let Some(msg) = viewer_ended_msg {
-            self.viewer = None;
-            self.viewer_phase = None;
-            self.video_texture = None;
-            self.last_frame_seq = 0;
-            self.latest_transfer = None;
-            self.input_tracker.release_focus();
-            if self.is_fullscreen {
-                self.is_fullscreen = false;
-                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-            }
-            self.set_notice(msg, false);
+            self.disconnect_viewer_now(ctx, Some(msg));
         }
     }
 
@@ -366,6 +472,12 @@ impl RmtDeskApp {
         let phase = self.viewer_phase.clone();
         let mut disconnect_clicked = false;
         let mut cmd_queue: Vec<ViewerCmd> = Vec::new();
+
+        // Support F11 fullscreen toggle while viewing remote screen
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            self.is_fullscreen = !self.is_fullscreen;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.is_fullscreen));
+        }
 
         // Detect OS drag-and-drop files directly onto remote desktop canvas!
         let (hovering_files, dropped_paths): (bool, Vec<PathBuf>) = ctx.input(|i| {
@@ -637,7 +749,8 @@ impl RmtDeskApp {
             });
 
         if disconnect_clicked {
-            cmd_queue.push(ViewerCmd::Disconnect);
+            self.disconnect_viewer_now(ctx, Some("已断开远程连接".into()));
+            return;
         }
 
         if let Some(ref v) = self.viewer {
@@ -654,12 +767,15 @@ impl RmtDeskApp {
         cmd_queue: &mut Vec<ViewerCmd>,
         disconnect_clicked: &mut bool,
     ) {
+        let mon_count = stats.monitors.len();
+        let active_mon_label = format_monitor_short_label(stats.active_monitor, &stats.monitors);
+
         egui::Area::new(egui::Id::new("uu_floating_pill"))
             .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 10.0))
             .show(ctx, |ui| {
                 Frame::none()
-                    .fill(Color32::from_rgba_unmultiplied(15, 23, 34, 232))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(51, 74, 98)))
+                    .fill(Color32::from_rgba_unmultiplied(12, 19, 29, 238))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 68, 92)))
                     .rounding(Rounding::same(16.0))
                     .inner_margin(Margin::symmetric(14.0, 7.0))
                     .show(ui, |ui| {
@@ -672,21 +788,68 @@ impl RmtDeskApp {
                             ui.label(RichText::new("●").color(badge_color).size(11.0));
                             ui.label(
                                 RichText::new(format!(
-                                    "{} · {}×{} · {:.0} fps · {:.1} Mbps · {} ms",
+                                    "{} · {}×{} · {:.0} fps · {} ms",
                                     stats.transport.label_zh(),
                                     stats.width,
                                     stats.height,
                                     stats.fps,
-                                    stats.bitrate_mbps,
                                     stats.rtt_ms
                                 ))
                                 .color(Color32::from_rgb(226, 232, 240))
                                 .size(12.5),
                             );
                             ui.separator();
+
+                            // Always-accessible Multi-Monitor Quick Switcher on main pill!
+                            if mon_count > 1
+                                && ui
+                                    .small_button("◀")
+                                    .on_hover_text("切换到上一个显示器")
+                                    .clicked()
+                            {
+                                let prev = cycle_monitor(stats.active_monitor, mon_count, false);
+                                cmd_queue.push(ViewerCmd::SwitchMonitor(prev));
+                            }
+                            let mon_btn = egui::Button::new(
+                                RichText::new(format!("🖥 {active_mon_label} ▾"))
+                                    .size(12.0)
+                                    .color(if self.monitor_popover_open {
+                                        Color32::from_rgb(110, 231, 183)
+                                    } else {
+                                        Color32::from_rgb(226, 232, 240)
+                                    }),
+                            )
+                            .fill(if self.monitor_popover_open {
+                                Color32::from_rgb(16, 64, 56)
+                            } else {
+                                Color32::from_rgb(24, 38, 54)
+                            })
+                            .rounding(Rounding::same(8.0));
+                            if ui
+                                .add(mon_btn)
+                                .on_hover_text("打开多显示器可视化拓扑切换面板")
+                                .clicked()
+                            {
+                                self.monitor_popover_open = !self.monitor_popover_open;
+                            }
+                            if mon_count > 1
+                                && ui
+                                    .small_button("▶")
+                                    .on_hover_text("切换到下一个显示器")
+                                    .clicked()
+                            {
+                                let next = cycle_monitor(stats.active_monitor, mon_count, true);
+                                cmd_queue.push(ViewerCmd::SwitchMonitor(next));
+                            }
+
+                            ui.separator();
                             if stats.allow_audio {
                                 let snd_lbl = if self.audio_muted { "🔇" } else { "🔊" };
-                                if ui.small_button(snd_lbl).clicked() {
+                                if ui
+                                    .small_button(snd_lbl)
+                                    .on_hover_text("静音 / 取消静音远端声音")
+                                    .clicked()
+                                {
                                     self.audio_muted = !self.audio_muted;
                                     cmd_queue.push(ViewerCmd::SetAudio {
                                         muted: self.audio_muted,
@@ -700,6 +863,7 @@ impl RmtDeskApp {
                             }
                             if ui
                                 .small_button(if self.is_fullscreen { "退出全屏" } else { "全屏" })
+                                .on_hover_text("快捷键 F11 切换全屏")
                                 .clicked()
                             {
                                 self.is_fullscreen = !self.is_fullscreen;
@@ -708,9 +872,10 @@ impl RmtDeskApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("断开").color(Color32::WHITE).size(12.0),
+                                        RichText::new("断开").color(Color32::WHITE).strong().size(12.0),
                                     )
-                                    .fill(Color32::from_rgb(185, 28, 28)),
+                                    .fill(Color32::from_rgb(200, 32, 32))
+                                    .rounding(Rounding::same(8.0)),
                                 )
                                 .clicked()
                             {
@@ -726,11 +891,12 @@ impl RmtDeskApp {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!(
-                                        "远端: {} ({})  |  编码: {} ({})  |  解码: {:.1} ms  |  丢包: {:.1}%  |  FEC纠错: {}  |  重连: {}",
+                                        "远端: {} ({})  |  编码: {} ({})  |  码率: {:.1} Mbps  |  解码: {:.1} ms  |  丢包: {:.1}%  |  FEC: {}  |  重连: {}",
                                         stats.host_name,
                                         stats.host_os.label(),
                                         stats.encoder_name,
                                         if stats.encoder_hardware { "硬编" } else { "软编" },
+                                        stats.bitrate_mbps,
                                         stats.decode_ms,
                                         stats.loss_percent,
                                         stats.fec_recovered,
@@ -755,28 +921,6 @@ impl RmtDeskApp {
                                             }
                                         }
                                     });
-
-                                if stats.monitors.len() > 1 {
-                                    ui.label(RichText::new("屏幕:").size(12.0).color(Color32::from_rgb(203, 213, 225)));
-                                    let mut sel_mon = stats.active_monitor;
-                                    egui::ComboBox::from_id_salt("live_monitor_combo")
-                                        .selected_text(format!("屏 {}", sel_mon + 1))
-                                        .width(74.0)
-                                        .show_ui(ui, |ui| {
-                                            for m in &stats.monitors {
-                                                let lbl = format!(
-                                                    "屏 {} ({}×{}){}",
-                                                    m.index + 1,
-                                                    m.width,
-                                                    m.height,
-                                                    if m.is_primary { " 主" } else { "" }
-                                                );
-                                                if ui.selectable_value(&mut sel_mon, m.index, lbl).clicked() {
-                                                    cmd_queue.push(ViewerCmd::SwitchMonitor(m.index));
-                                                }
-                                            }
-                                        });
-                                }
 
                                 if stats.allow_audio {
                                     ui.label(RichText::new("音量:").size(12.0).color(Color32::from_rgb(203, 213, 225)));
@@ -821,6 +965,17 @@ impl RmtDeskApp {
                                     cmd_queue.push(ViewerCmd::SetAutoClipboard(self.config.auto_clipboard));
                                 }
 
+                                if ui
+                                    .small_button("📁 发送文件")
+                                    .on_hover_text("选择本地文件加密发送到远端（也支持直接拖放到画面）")
+                                    .clicked()
+                                {
+                                    if let Some(path) = pick_file_to_send() {
+                                        self.transfer_dismissed_id = 0;
+                                        cmd_queue.push(ViewerCmd::SendFile(path));
+                                    }
+                                }
+
                                 if ui.small_button("刷新关键帧").clicked() {
                                     cmd_queue.push(ViewerCmd::RequestKeyframe);
                                 }
@@ -850,6 +1005,203 @@ impl RmtDeskApp {
                         }
                     });
             });
+
+        if self.monitor_popover_open {
+            self.render_monitor_topology_popover(ctx, stats, cmd_queue);
+        }
+    }
+
+    fn render_monitor_topology_popover(
+        &mut self,
+        ctx: &egui::Context,
+        stats: &ViewerStats,
+        cmd_queue: &mut Vec<ViewerCmd>,
+    ) {
+        let mut close_popover = false;
+        let offset_y = if self.pill_expanded { 148.0 } else { 54.0 };
+
+        egui::Area::new(egui::Id::new("monitor_topology_popover"))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, offset_y))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::none()
+                    .fill(Color32::from_rgba_unmultiplied(13, 21, 32, 246))
+                    .stroke(Stroke::new(1.2_f32, Color32::from_rgb(32, 148, 122)))
+                    .rounding(Rounding::same(14.0))
+                    .inner_margin(Margin::same(14.0))
+                    .show(ui, |ui| {
+                        ui.set_min_width(360.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "🖥 远端显示器布局（共 {} 块）",
+                                    stats.monitors.len()
+                                ))
+                                .size(13.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("×").clicked() {
+                                    close_popover = true;
+                                }
+                                if ui
+                                    .small_button("🔄 刷新显示器")
+                                    .on_hover_text("热插拔外接显示器后重新检测远端屏幕")
+                                    .clicked()
+                                {
+                                    cmd_queue.push(ViewerCmd::RefreshMonitors);
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+
+                        // Proportional interactive visual topology map
+                        let map_size = Vec2::new(340.0, 128.0);
+                        let (map_rect, _) = ui.allocate_exact_size(map_size, Sense::hover());
+                        ui.painter().rect(
+                            map_rect,
+                            Rounding::same(10.0),
+                            Color32::from_rgb(9, 15, 24),
+                            Stroke::new(1.0_f32, Color32::from_rgb(34, 49, 68)),
+                        );
+
+                        if !stats.monitors.is_empty() {
+                            let min_l = stats.monitors.iter().map(|m| m.left).min().unwrap_or(0) as f32;
+                            let min_t = stats.monitors.iter().map(|m| m.top).min().unwrap_or(0) as f32;
+                            let max_r = stats
+                                .monitors
+                                .iter()
+                                .map(|m| m.left + m.width as i32)
+                                .max()
+                                .unwrap_or(1920) as f32;
+                            let max_b = stats
+                                .monitors
+                                .iter()
+                                .map(|m| m.top + m.height as i32)
+                                .max()
+                                .unwrap_or(1080) as f32;
+                            let total_w = (max_r - min_l).max(1.0);
+                            let total_h = (max_b - min_t).max(1.0);
+                            let inner = map_rect.shrink(12.0);
+                            let scale = (inner.width() / total_w).min(inner.height() / total_h);
+                            let offset = egui::pos2(
+                                inner.center().x - (total_w * scale) * 0.5,
+                                inner.center().y - (total_h * scale) * 0.5,
+                            );
+
+                            for m in &stats.monitors {
+                                let r = egui::Rect::from_min_size(
+                                    egui::pos2(
+                                        offset.x + (m.left as f32 - min_l) * scale,
+                                        offset.y + (m.top as f32 - min_t) * scale,
+                                    ),
+                                    Vec2::new(
+                                        (m.width as f32 * scale).max(28.0),
+                                        (m.height as f32 * scale).max(22.0),
+                                    ),
+                                )
+                                .shrink(2.0);
+                                let resp = ui.interact(
+                                    r,
+                                    egui::Id::new(("mon_tile", m.index)),
+                                    Sense::click(),
+                                );
+                                let is_active = stats.active_monitor == m.index
+                                    || stats.active_monitor == ALL_MONITORS_INDEX;
+                                let fill = if stats.active_monitor == m.index {
+                                    Color32::from_rgb(16, 128, 98)
+                                } else if stats.active_monitor == ALL_MONITORS_INDEX {
+                                    Color32::from_rgb(20, 88, 96)
+                                } else if resp.hovered() {
+                                    Color32::from_rgb(32, 62, 92)
+                                } else {
+                                    Color32::from_rgb(22, 34, 49)
+                                };
+                                let stroke_col = if is_active {
+                                    Color32::from_rgb(110, 231, 183)
+                                } else if resp.hovered() {
+                                    Color32::from_rgb(56, 189, 248)
+                                } else {
+                                    Color32::from_rgb(64, 86, 110)
+                                };
+                                ui.painter().rect(
+                                    r,
+                                    Rounding::same(6.0),
+                                    fill,
+                                    Stroke::new(1.5_f32, stroke_col),
+                                );
+                                let label_top = if m.is_primary {
+                                    format!("屏 {} · 主", m.index + 1)
+                                } else {
+                                    format!("屏 {}", m.index + 1)
+                                };
+                                ui.painter().text(
+                                    egui::pos2(r.center().x, r.center().y - 7.0),
+                                    Align2::CENTER_CENTER,
+                                    label_top,
+                                    egui::FontId::proportional(12.5),
+                                    Color32::WHITE,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(r.center().x, r.center().y + 9.0),
+                                    Align2::CENTER_CENTER,
+                                    format!("{}×{}", m.width, m.height),
+                                    egui::FontId::proportional(10.5),
+                                    Color32::from_rgb(203, 213, 225),
+                                );
+                                if resp
+                                    .on_hover_text(format!(
+                                        "{}\n分辨率: {}×{}  坐标: ({}, {})",
+                                        m.name, m.width, m.height, m.left, m.top
+                                    ))
+                                    .clicked()
+                                {
+                                    cmd_queue.push(ViewerCmd::SwitchMonitor(m.index));
+                                    close_popover = true;
+                                }
+                            }
+                        }
+
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for m in &stats.monitors {
+                                let selected = stats.active_monitor == m.index;
+                                let txt = format!(
+                                    "屏 {}{}",
+                                    m.index + 1,
+                                    if m.is_primary { "(主)" } else { "" }
+                                );
+                                if ui.selectable_label(selected, txt).clicked() {
+                                    cmd_queue.push(ViewerCmd::SwitchMonitor(m.index));
+                                    close_popover = true;
+                                }
+                            }
+                            if stats.monitors.len() > 1 {
+                                let all_sel = stats.active_monitor == ALL_MONITORS_INDEX;
+                                let all_btn = egui::Button::new(
+                                    RichText::new("🖥 全部屏幕（全景联合）")
+                                        .size(12.0)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(if all_sel {
+                                    Color32::from_rgb(16, 152, 118)
+                                } else {
+                                    Color32::from_rgb(30, 52, 74)
+                                })
+                                .rounding(Rounding::same(7.0));
+                                if ui.add(all_btn).clicked() {
+                                    cmd_queue.push(ViewerCmd::SwitchMonitor(ALL_MONITORS_INDEX));
+                                    close_popover = true;
+                                }
+                            }
+                        });
+                    });
+            });
+
+        if close_popover {
+            self.monitor_popover_open = false;
+        }
     }
 
     fn render_top_bar(&mut self, ctx: &egui::Context) {
@@ -871,9 +1223,12 @@ impl RmtDeskApp {
                             .color(Color32::from_rgb(110, 231, 183)),
                     );
                     ui.label(
-                        RichText::new("v0.5 原生高性能远程桌面 · C11 + Rust · 硬件编码 + 音频 + 文件直传")
-                            .size(12.5)
-                            .color(Color32::from_rgb(186, 210, 218)),
+                        RichText::new(format!(
+                            "v{} 原生高性能远程桌面 · C11 + Rust · 多屏全景 + 硬件编码 + 音频 + 文件直传",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .size(12.5)
+                        .color(Color32::from_rgb(186, 210, 218)),
                     );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -886,7 +1241,9 @@ impl RmtDeskApp {
 
                         ui.add_space(10.0);
 
-                        let (dot, text) = match self.signaling.status() {
+                        let sig_status = self.signaling.status();
+                        let is_online = matches!(sig_status, SignalingStatus::Online { .. });
+                        let (dot, text) = match sig_status {
                             SignalingStatus::Online { public_udp_addr, .. } => {
                                 let p2p = if public_udp_addr.is_some() {
                                     "P2P / 中继就绪"
@@ -904,7 +1261,7 @@ impl RmtDeskApp {
                             ),
                             SignalingStatus::Reconnecting(reason) => (
                                 Color32::from_rgb(239, 68, 68),
-                                format!("重连中 ({})", truncate_str(&reason, 22)),
+                                format!("未连信令 ({})", truncate_str(&reason, 18)),
                             ),
                             SignalingStatus::Disconnected => {
                                 (Color32::from_rgb(148, 163, 184), "离线".to_string())
@@ -926,6 +1283,24 @@ impl RmtDeskApp {
                                             .color(Color32::from_rgb(110, 231, 183)),
                                     );
                                 });
+                        } else if !is_online {
+                            ui.add_space(8.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("⚡ 一键启本机服务")
+                                            .size(11.5)
+                                            .color(Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(Color32::from_rgb(14, 132, 102))
+                                    .rounding(Rounding::same(8.0)),
+                                )
+                                .on_hover_text("在本机启动信令与中继服务，适合局域网零配置直连或本机测试")
+                                .clicked()
+                            {
+                                self.start_embedded_server_now();
+                            }
                         }
                     });
                 });
@@ -1046,20 +1421,25 @@ impl RmtDeskApp {
                         ui.checkbox(&mut pending.allow_audio, "共享本机系统声音 (WASAPI)");
                         ui.add_space(12.0);
                         ui.label("共享显示器:");
+                        let consent_mon_txt = format_monitor_long_label(
+                            pending.selected_monitor,
+                            &pending.req.monitors,
+                        );
                         egui::ComboBox::from_id_salt("consent_mon_combo")
-                            .selected_text(format!("显示器 {}", pending.selected_monitor + 1))
+                            .selected_text(consent_mon_txt)
                             .show_ui(ui, |ui| {
                                 for m in &pending.req.monitors {
                                     ui.selectable_value(
                                         &mut pending.selected_monitor,
                                         m.index,
-                                        format!(
-                                            "显示器 {} ({}×{}){}",
-                                            m.index + 1,
-                                            m.width,
-                                            m.height,
-                                            if m.is_primary { " · 主屏" } else { "" }
-                                        ),
+                                        format_monitor_long_label(m.index, &pending.req.monitors),
+                                    );
+                                }
+                                if pending.req.monitors.len() > 1 {
+                                    ui.selectable_value(
+                                        &mut pending.selected_monitor,
+                                        ALL_MONITORS_INDEX,
+                                        "🖥 全部屏幕（全景联合视图）",
                                     );
                                 }
                             });
@@ -1108,8 +1488,9 @@ impl RmtDeskApp {
             ui.add_space(14.0);
         }
 
-        // 2. Active Host Sharing Emergency Control Bar
+        // 2. Active Host Sharing Emergency Control Bar (with live multi-monitor switch!)
         if let Some(st) = self.active_host_stats.clone() {
+            let shared_mon_lbl = format_monitor_short_label(st.active_monitor, &st.monitors);
             Frame::none()
                 .fill(Color32::from_rgb(46, 24, 24))
                 .stroke(Stroke::new(1.5_f32, Color32::from_rgb(239, 68, 68)))
@@ -1119,14 +1500,13 @@ impl RmtDeskApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(format!(
-                                "● 正在共享给 {}  |  {}  |  {}×{} {:.0} fps ({:.1} Mbps)  |  {}  |  {}",
+                                "● 正在共享 [{shared_mon_lbl}] 给 {}  |  {}  |  {}×{} {:.0} fps ({:.1} Mbps)  |  {}",
                                 st.viewer_id.to_grouped(),
                                 st.transport.label_zh(),
                                 st.width,
                                 st.height,
                                 st.fps,
                                 st.bitrate_mbps,
-                                st.encoder_name,
                                 if st.allow_control { "键鼠已开启" } else { "仅观看" }
                             ))
                             .color(Color32::from_rgb(254, 226, 226))
@@ -1142,11 +1522,7 @@ impl RmtDeskApp {
                                 )
                                 .clicked()
                             {
-                                if let Some(ref tx) = self.host_ctrl_tx {
-                                    let _ = tx.try_send(HostControlCmd::Stop(
-                                        "被控方已在本机结束共享".into(),
-                                    ));
-                                }
+                                self.stop_host_now("被控方已在本机结束共享");
                             }
                             let aud_lbl = if st.allow_audio { "静音声音" } else { "开启声音" };
                             if ui.button(aud_lbl).clicked() {
@@ -1165,6 +1541,40 @@ impl RmtDeskApp {
                                         !st.allow_control,
                                     ));
                                 }
+                            }
+                            if st.monitors.len() > 1 {
+                                let mut sel_host_mon = st.active_monitor;
+                                egui::ComboBox::from_id_salt("active_host_mon_combo")
+                                    .selected_text(format!("🖥 {shared_mon_lbl}"))
+                                    .width(96.0)
+                                    .show_ui(ui, |ui| {
+                                        for m in &st.monitors {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut sel_host_mon,
+                                                    m.index,
+                                                    format_monitor_long_label(m.index, &st.monitors),
+                                                )
+                                                .clicked()
+                                            {
+                                                if let Some(ref tx) = self.host_ctrl_tx {
+                                                    let _ = tx.try_send(HostControlCmd::SwitchMonitor(m.index));
+                                                }
+                                            }
+                                        }
+                                        if ui
+                                            .selectable_value(
+                                                &mut sel_host_mon,
+                                                ALL_MONITORS_INDEX,
+                                                "🖥 全部屏幕（全景）",
+                                            )
+                                            .clicked()
+                                        {
+                                            if let Some(ref tx) = self.host_ctrl_tx {
+                                                let _ = tx.try_send(HostControlCmd::SwitchMonitor(ALL_MONITORS_INDEX));
+                                            }
+                                        }
+                                    });
                             }
                         });
                     });
@@ -1205,6 +1615,35 @@ impl RmtDeskApp {
                             .color(Color32::from_rgb(138, 158, 174)),
                     );
                     ui.add_space(14.0);
+
+                    if !self.config.recent_devices.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("快捷选择:")
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(138, 158, 174)),
+                            );
+                            let mut picked_id: Option<String> = None;
+                            for dev in self.config.recent_devices.iter().take(4) {
+                                let chip_txt = if dev.alias.is_empty() {
+                                    truncate_str(&dev.device_id, 8)
+                                } else {
+                                    truncate_str(&dev.alias, 12)
+                                };
+                                if ui.small_button(format!("🖥 {chip_txt}")).clicked() {
+                                    picked_id = Some(
+                                        DeviceId::parse_flexible(&dev.device_id)
+                                            .map(|id| id.to_grouped())
+                                            .unwrap_or_else(|_| dev.device_id.clone()),
+                                    );
+                                }
+                            }
+                            if let Some(id_str) = picked_id {
+                                self.target_id_input = id_str;
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
 
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("对方设备 ID").strong());
@@ -1259,14 +1698,33 @@ impl RmtDeskApp {
                     ui.add_space(12.0);
                     ui.label(RichText::new("画质档位").strong());
                     ui.add_space(4.0);
-                    egui::ComboBox::from_id_salt("home_quality_combo")
-                        .width(ui.available_width())
-                        .selected_text(self.quality_input.label_zh())
-                        .show_ui(ui, |ui| {
-                            for q in QualityPreset::ALL {
-                                ui.selectable_value(&mut self.quality_input, q, q.label_zh());
+                    ui.horizontal_wrapped(|ui| {
+                        for q in QualityPreset::ALL {
+                            let selected = self.quality_input == q;
+                            let btn = egui::Button::new(
+                                RichText::new(q.short_label())
+                                    .size(12.5)
+                                    .color(if selected {
+                                        Color32::WHITE
+                                    } else if dark {
+                                        Color32::from_rgb(203, 213, 225)
+                                    } else {
+                                        Color32::from_rgb(30, 50, 62)
+                                    }),
+                            )
+                            .fill(if selected {
+                                Color32::from_rgb(14, 132, 102)
+                            } else if dark {
+                                Color32::from_rgb(30, 44, 60)
+                            } else {
+                                Color32::from_rgb(226, 236, 240)
+                            })
+                            .rounding(Rounding::same(8.0));
+                            if ui.add(btn).on_hover_text(q.label_zh()).clicked() {
+                                self.quality_input = q;
                             }
-                        });
+                        }
+                    });
 
                     ui.add_space(10.0);
                     ui.label(RichText::new("网络链路策略").strong());
@@ -1415,6 +1873,68 @@ impl RmtDeskApp {
                                 .color(Color32::from_rgb(165, 198, 204)),
                         );
                     }
+
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    // Local Multi-Monitor Overview & Default Shared Display Selector
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "🖥 本机显示器（检测到 {} 块）",
+                                self.local_monitors.len()
+                            ))
+                            .size(13.0)
+                            .strong()
+                            .color(Color32::from_rgb(209, 250, 229)),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .small_button("🔄 刷新")
+                                .on_hover_text("重新检测本机连接的多块显示器")
+                                .clicked()
+                            {
+                                self.refresh_local_monitors();
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let default_mon_label = format_monitor_long_label(
+                        self.config.default_host_monitor,
+                        &self.local_monitors,
+                    );
+                    let mut sel_def_mon = self.config.default_host_monitor;
+                    egui::ComboBox::from_id_salt("host_default_mon_combo")
+                        .width(ui.available_width())
+                        .selected_text(format!("默认共享: {default_mon_label}"))
+                        .show_ui(ui, |ui| {
+                            for m in &self.local_monitors {
+                                if ui
+                                    .selectable_value(
+                                        &mut sel_def_mon,
+                                        m.index,
+                                        format_monitor_long_label(m.index, &self.local_monitors),
+                                    )
+                                    .clicked()
+                                {
+                                    self.config.default_host_monitor = sel_def_mon;
+                                    self.config.save(&self.data_dir);
+                                }
+                            }
+                            if self.local_monitors.len() > 1
+                                && ui
+                                    .selectable_value(
+                                        &mut sel_def_mon,
+                                        ALL_MONITORS_INDEX,
+                                        "🖥 全部屏幕（全景联合视图）",
+                                    )
+                                    .clicked()
+                            {
+                                self.config.default_host_monitor = ALL_MONITORS_INDEX;
+                                self.config.save(&self.data_dir);
+                            }
+                        });
 
                     ui.add_space(14.0);
                     ui.separator();
@@ -1781,15 +2301,99 @@ impl RmtDeskApp {
                 );
             });
     }
+    fn render_close_confirm_modal(&mut self, ctx: &egui::Context) {
+        if !self.close_confirm_open {
+            return;
+        }
+        egui::Area::new(egui::Id::new("close_confirm_backdrop"))
+            .fixed_pos(egui::pos2(0.0, 0.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let screen = ctx.screen_rect();
+                ui.painter().rect_filled(
+                    screen,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(5, 9, 15, 175),
+                );
+            });
+
+        egui::Window::new("确认退出 RMTDesk")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_min_width(340.0);
+                let active_desc = if self.viewer.is_some() && self.active_host_stats.is_some() {
+                    "当前同时存在远程控制与屏幕共享会话。"
+                } else if self.viewer.is_some() {
+                    "当前正在进行远程控制会话，关闭窗口将立即断开连接。"
+                } else {
+                    "当前正在共享本机桌面，关闭窗口将立即结束远程共享。"
+                };
+                ui.label(RichText::new(active_desc).size(13.5));
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("断开并退出").color(Color32::WHITE).strong(),
+                            )
+                            .fill(Color32::from_rgb(200, 32, 32))
+                            .rounding(Rounding::same(8.0)),
+                        )
+                        .clicked()
+                    {
+                        self.close_confirm_open = false;
+                        self.shutdown_all();
+                        self.allow_close_now = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new("仅断开返回主页").rounding(Rounding::same(8.0)),
+                        )
+                        .clicked()
+                    {
+                        self.close_confirm_open = false;
+                        if self.viewer.is_some() {
+                            self.disconnect_viewer_now(ctx, Some("已断开远程连接".into()));
+                        }
+                        if self.active_host_stats.is_some() || self.pending_consent.is_some() {
+                            self.stop_host_now("已停止本机远程共享");
+                            self.set_notice("已停止本机远程共享", false);
+                        }
+                    }
+                    if ui
+                        .add(egui::Button::new("取消").rounding(Rounding::same(8.0)))
+                        .clicked()
+                    {
+                        self.close_confirm_open = false;
+                    }
+                });
+            });
+    }
 }
 
 impl eframe::App for RmtDeskApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background(ctx);
 
+        // Graceful Window Close interception: confirm before dropping an active remote session,
+        // and guarantee clean signaling/server teardown when exiting.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close_now {
+            if self.viewer.is_some() || self.active_host_stats.is_some() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.close_confirm_open = true;
+            } else {
+                self.shutdown_all();
+            }
+        }
+
         if self.viewer.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(8));
             self.render_viewer_mode(ctx);
+            self.render_close_confirm_modal(ctx);
             return;
         }
 
@@ -1801,55 +2405,115 @@ impl eframe::App for RmtDeskApp {
             .frame(
                 Frame::none()
                     .fill(if self.config.dark_mode {
-                        Color32::from_rgb(14, 20, 27)
+                        Color32::from_rgb(11, 16, 23)
                     } else {
                         Color32::from_rgb(238, 243, 245)
                     })
-                    .inner_margin(Margin::same(22.0)),
+                    .inner_margin(Margin::same(20.0)),
             )
             .show(ctx, |ui| {
-                if let Some((ref msg, is_err)) = self.notice_banner.clone() {
-                    let (bg, border, txt) = if is_err {
-                        (
-                            Color32::from_rgba_unmultiplied(153, 27, 27, 45),
-                            Color32::from_rgb(239, 68, 68),
-                            Color32::from_rgb(252, 165, 165),
-                        )
-                    } else {
-                        (
-                            Color32::from_rgba_unmultiplied(16, 185, 129, 32),
-                            Color32::from_rgb(16, 185, 129),
-                            if self.config.dark_mode {
-                                Color32::from_rgb(167, 243, 208)
-                            } else {
-                                Color32::from_rgb(6, 95, 70)
-                            },
-                        )
-                    };
-                    Frame::none()
-                        .fill(bg)
-                        .stroke(Stroke::new(1.0_f32, border))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::symmetric(12.0, 8.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(msg).color(txt).size(13.0));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("×").clicked() {
-                                        self.notice_banner = None;
-                                    }
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    if let Some((ref msg, is_err)) = self.notice_banner.clone() {
+                        let (bg, border, txt) = if is_err {
+                            (
+                                Color32::from_rgba_unmultiplied(153, 27, 27, 45),
+                                Color32::from_rgb(239, 68, 68),
+                                Color32::from_rgb(252, 165, 165),
+                            )
+                        } else {
+                            (
+                                Color32::from_rgba_unmultiplied(16, 185, 129, 32),
+                                Color32::from_rgb(16, 185, 129),
+                                if self.config.dark_mode {
+                                    Color32::from_rgb(167, 243, 208)
+                                } else {
+                                    Color32::from_rgb(6, 95, 70)
+                                },
+                            )
+                        };
+                        Frame::none()
+                            .fill(bg)
+                            .stroke(Stroke::new(1.0_f32, border))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(12.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(msg).color(txt).size(13.0));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            self.notice_banner = None;
+                                        }
+                                    });
                                 });
                             });
-                        });
-                    ui.add_space(12.0);
-                }
+                        ui.add_space(12.0);
+                    }
 
-                match self.nav_tab {
-                    NavTab::Remote => self.render_remote_tab(ui),
-                    NavTab::Devices => self.render_devices_tab(ui),
-                    NavTab::Network => self.render_network_tab(ui),
-                }
+                    match self.nav_tab {
+                        NavTab::Remote => self.render_remote_tab(ui),
+                        NavTab::Devices => self.render_devices_tab(ui),
+                        NavTab::Network => self.render_network_tab(ui),
+                    }
+                });
             });
+
+        self.render_close_confirm_modal(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown_all();
+    }
+}
+
+fn format_monitor_short_label(active: u32, monitors: &[MonitorInfo]) -> String {
+    if active == ALL_MONITORS_INDEX {
+        "全部屏幕".to_string()
+    } else if monitors.len() > 1 {
+        format!("屏 {}/{}", active + 1, monitors.len())
+    } else {
+        format!("屏 {}", active + 1)
+    }
+}
+
+fn format_monitor_long_label(idx: u32, monitors: &[MonitorInfo]) -> String {
+    if idx == ALL_MONITORS_INDEX {
+        return "全部屏幕（全景联合视图）".to_string();
+    }
+    if let Some(m) = monitors.get(idx as usize) {
+        let name = truncate_str(&m.name, 18);
+        format!(
+            "屏 {} · {} ({}×{}){}",
+            m.index + 1,
+            name,
+            m.width,
+            m.height,
+            if m.is_primary { " [主]" } else { "" }
+        )
+    } else {
+        format!("屏 {}", idx + 1)
+    }
+}
+
+fn cycle_monitor(current: u32, count: usize, forward: bool) -> u32 {
+    if count <= 1 {
+        return 0;
+    }
+    // Cycle order: 0, 1, ..., count-1, ALL_MONITORS_INDEX
+    let total = count + 1;
+    let pos = if current == ALL_MONITORS_INDEX {
+        count
+    } else {
+        (current as usize).min(count - 1)
+    };
+    let next_pos = if forward {
+        (pos + 1) % total
+    } else {
+        (pos + total - 1) % total
+    };
+    if next_pos == count {
+        ALL_MONITORS_INDEX
+    } else {
+        next_pos as u32
     }
 }
 
@@ -1933,10 +2597,9 @@ fn install_cjk_fonts(ctx: &egui::Context) {
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
             let mut fonts = FontDefinitions::default();
-            fonts.font_data.insert(
-                "system_cjk".to_owned(),
-                FontData::from_owned(bytes).into(),
-            );
+            fonts
+                .font_data
+                .insert("system_cjk".to_owned(), FontData::from_owned(bytes));
             fonts
                 .families
                 .entry(FontFamily::Proportional)

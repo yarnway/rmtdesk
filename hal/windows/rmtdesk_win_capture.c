@@ -12,6 +12,8 @@
 
 struct RmtdeskCapturer {
     uint32_t monitor_index;
+    int32_t capture_all_monitors;
+    wchar_t mon_device[32];
     int32_t mon_left;
     int32_t mon_top;
     uint32_t width;
@@ -132,16 +134,17 @@ static int init_dxgi(RmtdeskCapturer* cap) {
             if (SUCCEEDED(IDXGIOutput_GetDesc(output, &desc)) && desc.AttachedToDesktop) {
                 uint32_t dw = (uint32_t)(desc.DesktopCoordinates.right - desc.DesktopCoordinates.left);
                 uint32_t dh = (uint32_t)(desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top);
-                int exact_match = (desc.DesktopCoordinates.left == cap->mon_left &&
-                                   desc.DesktopCoordinates.top == cap->mon_top &&
-                                   dw == cap->width && dh == cap->height);
-                if (exact_match && !best_output) {
+                int dev_match = (cap->mon_device[0] != L'\0' && wcscmp(desc.DeviceName, cap->mon_device) == 0);
+                int rect_match = (desc.DesktopCoordinates.left == cap->mon_left &&
+                                  desc.DesktopCoordinates.top == cap->mon_top &&
+                                  dw == cap->width && dh == cap->height);
+                if ((dev_match || rect_match) && !best_output) {
                     best_adapter = adapter;
                     IDXGIAdapter1_AddRef(best_adapter);
                     best_output = output;
                     best_desc = desc;
                     output = NULL;
-                } else if (!fallback_output && (global_output_idx == cap->monitor_index || global_output_idx == 0)) {
+                } else if (!fallback_output && global_output_idx == cap->monitor_index) {
                     fallback_adapter = adapter;
                     IDXGIAdapter1_AddRef(fallback_adapter);
                     fallback_output = output;
@@ -257,19 +260,54 @@ static int capture_gdi_into_raw(RmtdeskCapturer* cap) {
 
 RmtdeskCapturer* rmtdesk_capture_create(uint32_t monitor_index) {
     rmtdesk_init_dpi_awareness();
-    RmtdeskMonitorInfo mons[16];
-    uint32_t count = 0;
-    if (rmtdesk_enum_monitors(mons, 16, &count) != RMTDESK_OK || count == 0) return NULL;
-    if (monitor_index >= count) monitor_index = 0;
-
     RmtdeskCapturer* cap = (RmtdeskCapturer*)calloc(1, sizeof(RmtdeskCapturer));
     if (!cap) return NULL;
+    cap->backend = RMTDESK_CAP_GDI;
+
+    if (monitor_index == RMTDESK_MONITOR_ALL) {
+        int32_t vx = 0, vy = 0, vw = 1920, vh = 1080;
+        rmtdesk_get_virtual_screen(&vx, &vy, &vw, &vh);
+        cap->monitor_index = RMTDESK_MONITOR_ALL;
+        cap->capture_all_monitors = 1;
+        cap->mon_left = vx;
+        cap->mon_top = vy;
+        cap->width = (uint32_t)(vw > 0 ? vw : 1920);
+        cap->height = (uint32_t)(vh > 0 ? vh : 1080);
+        if (ensure_buffers(cap, cap->width, cap->height) != RMTDESK_OK) {
+            free(cap);
+            return NULL;
+        }
+        /* Virtual-desktop panoramic capture spans heterogeneous adapters cleanly via GDI BitBlt. */
+        return cap;
+    }
+
+    RmtdeskMonitorInfo mons[16];
+    uint32_t count = 0;
+    if (rmtdesk_enum_monitors(mons, 16, &count) != RMTDESK_OK || count == 0) {
+        free(cap);
+        return NULL;
+    }
+    if (monitor_index >= count) monitor_index = 0;
+
     cap->monitor_index = monitor_index;
     cap->mon_left = mons[monitor_index].left;
     cap->mon_top = mons[monitor_index].top;
     cap->width = mons[monitor_index].width;
     cap->height = mons[monitor_index].height;
-    cap->backend = RMTDESK_CAP_GDI;
+
+    POINT center = {
+        cap->mon_left + (LONG)(cap->width / 2),
+        cap->mon_top + (LONG)(cap->height / 2)
+    };
+    HMONITOR hmon = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+    if (hmon) {
+        MONITORINFOEXW mi;
+        ZeroMemory(&mi, sizeof(mi));
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hmon, (MONITORINFO*)&mi)) {
+            wcsncpy_s(cap->mon_device, 32, mi.szDevice, _TRUNCATE);
+        }
+    }
 
     if (ensure_buffers(cap, cap->width, cap->height) != RMTDESK_OK) {
         free(cap);

@@ -165,20 +165,30 @@ impl RawPeerLink {
     }
 }
 
+pub struct PeerLinkParams<'a> {
+    pub session_id: u64,
+    pub is_host: bool,
+    pub pref: TransportPreference,
+    pub local_udp_socket: Arc<UdpSocket>,
+    pub peer_endpoints: &'a [SocketAddr],
+    pub server_tcp: SocketAddr,
+    pub server_udp: SocketAddr,
+}
+
 /// Three-tier link establishment:
 /// Tier 1: Direct UDP P2P hole-punching (LAN + NAT public endpoints)
 /// Tier 2: Zero-HoL UDP Relay via signaling server
 /// Tier 3: TCP Relay fallback via signaling server
-#[allow(clippy::too_many_arguments)]
-pub async fn establish_peer_link(
-    session_id: u64,
-    is_host: bool,
-    pref: TransportPreference,
-    local_udp_socket: Arc<UdpSocket>,
-    peer_endpoints: &[SocketAddr],
-    server_tcp: SocketAddr,
-    server_udp: SocketAddr,
-) -> Result<RawPeerLink, NetError> {
+pub async fn establish_peer_link(params: PeerLinkParams<'_>) -> Result<RawPeerLink, NetError> {
+    let PeerLinkParams {
+        session_id,
+        is_host,
+        pref,
+        local_udp_socket,
+        peer_endpoints,
+        server_tcp,
+        server_udp,
+    } = params;
     // Tier 1: Direct UDP P2P Hole-Punching
     if pref == TransportPreference::AutoDirectFirst && !peer_endpoints.is_empty() {
         if let Some(peer_addr) =

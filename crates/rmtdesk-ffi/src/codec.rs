@@ -15,8 +15,6 @@ pub struct DecodedRgbaFrame<'a> {
 
 pub struct H264Encoder {
     raw: *mut sys::RmtdeskH264Encoder,
-    width: u32,
-    height: u32,
 }
 
 unsafe impl Send for H264Encoder {}
@@ -29,15 +27,7 @@ impl H264Encoder {
         if raw.is_null() {
             return Err(FfiError::Codec(-4));
         }
-        Ok(Self {
-            raw,
-            width: w,
-            height: h,
-        })
-    }
-
-    pub fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
+        Ok(Self { raw })
     }
 
     pub fn is_hardware(&self) -> bool {
@@ -54,10 +44,6 @@ impl H264Encoder {
         } else {
             "H.264 MFT".to_string()
         }
-    }
-
-    pub fn force_keyframe(&mut self) -> Result<(), FfiError> {
-        FfiError::from_code(unsafe { sys::rmtdesk_h264_encoder_force_keyframe(self.raw) })
     }
 
     pub fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), FfiError> {

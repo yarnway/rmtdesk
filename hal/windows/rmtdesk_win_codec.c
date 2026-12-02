@@ -54,7 +54,7 @@ static const GUID LOCAL_CODECAPI_AVEncH264CABACEnable = {0xee6cad62, 0xd305, 0x4
 
 static volatile LONG g_media_ref = 0;
 
-int32_t rmtdesk_media_init(void) {
+static int32_t rmtdesk_media_init(void) {
     /* COM initialization is per-thread on Windows; always initialize on calling thread. */
     (void)CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (InterlockedIncrement(&g_media_ref) == 1) {
@@ -66,7 +66,7 @@ int32_t rmtdesk_media_init(void) {
     return RMTDESK_OK;
 }
 
-void rmtdesk_media_shutdown(void) {
+static void rmtdesk_media_shutdown(void) {
     LONG v = InterlockedDecrement(&g_media_ref);
     if (v == 0) MFShutdown();
     else if (v < 0) InterlockedExchange(&g_media_ref, 0);
@@ -613,7 +613,7 @@ int32_t rmtdesk_h264_encoder_name(const RmtdeskH264Encoder* enc, char* buf, uint
     return RMTDESK_OK;
 }
 
-int32_t rmtdesk_h264_encoder_force_keyframe(RmtdeskH264Encoder* enc) {
+static int32_t rmtdesk_h264_encoder_force_keyframe(RmtdeskH264Encoder* enc) {
     if (!enc || !enc->codec_api) return RMTDESK_ERR_INVALID_ARG;
     set_codec_u32(enc->codec_api, &LOCAL_CODECAPI_AVEncVideoForceKeyFrame, 1);
     return RMTDESK_OK;

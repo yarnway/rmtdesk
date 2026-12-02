@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -98,11 +98,22 @@ fn unique_dest_path(dir: &Path, safe_name: &str) -> PathBuf {
     dir.join(format!("{stem}_copy"))
 }
 
+pub struct TransferCompletion {
+    pub ok: bool,
+    pub saved_path: String,
+    pub message: String,
+}
+
+pub struct ChunkApplyOutcome {
+    pub received_bytes: u64,
+    pub completion: Option<TransferCompletion>,
+}
+
 struct IncomingFile {
     file_name: String,
     part_path: PathBuf,
     final_path: PathBuf,
-    file: File,
+    writer: BufWriter<File>,
     total_size: u64,
     received: u64,
     expected_sha256: [u8; 32],
@@ -148,7 +159,7 @@ impl IncomingTransferManager {
                 file_name: safe_name,
                 part_path,
                 final_path,
-                file,
+                writer: BufWriter::with_capacity(256 * 1024, file),
                 total_size,
                 received: 0,
                 expected_sha256: sha256,
@@ -159,13 +170,13 @@ impl IncomingTransferManager {
         Ok(())
     }
 
-    /// Writes a chunk and returns `(received_bytes, Option<completion_result>)`.
+    /// Writes a buffered chunk and returns total bytes received plus optional completion outcome.
     pub fn on_chunk(
         &mut self,
         transfer_id: u64,
         offset: u64,
         data: &[u8],
-    ) -> Result<(u64, Option<(bool, String, String)>), String> {
+    ) -> Result<ChunkApplyOutcome, String> {
         let entry = self
             .active
             .get_mut(&transfer_id)
@@ -176,8 +187,11 @@ impl IncomingTransferManager {
                 entry.received
             ));
         }
+        if entry.received.saturating_add(data.len() as u64) > entry.total_size {
+            return Err("文件分块超出声明大小上限".to_string());
+        }
         entry
-            .file
+            .writer
             .write_all(data)
             .map_err(|e| format!("写入文件失败: {e}"))?;
         entry.hasher.update(data);
@@ -185,44 +199,65 @@ impl IncomingTransferManager {
 
         let received = entry.received;
         if received >= entry.total_size {
-            let done = self.active.remove(&transfer_id).unwrap();
-            let _ = done.file.sync_all();
-            drop(done.file);
+            let mut done = self.active.remove(&transfer_id).unwrap();
+            done.writer
+                .flush()
+                .map_err(|e| format!("刷新文件缓冲失败: {e}"))?;
+            let file = done
+                .writer
+                .into_inner()
+                .map_err(|e| format!("完成文件写入失败: {e}"))?;
+            let _ = file.sync_all();
+            drop(file);
             let actual: [u8; 32] = done.hasher.finalize().into();
             if actual == done.expected_sha256 {
                 if let Err(e) = fs::rename(&done.part_path, &done.final_path) {
                     let _ = fs::remove_file(&done.part_path);
-                    return Ok((received, Some((false, String::new(), format!("重命名文件失败: {e}")))));
+                    return Ok(ChunkApplyOutcome {
+                        received_bytes: received,
+                        completion: Some(TransferCompletion {
+                            ok: false,
+                            saved_path: String::new(),
+                            message: format!("重命名文件失败: {e}"),
+                        }),
+                    });
                 }
                 let saved = done.final_path.to_string_lossy().into_owned();
                 let secs = done.started_at.elapsed().as_secs_f64().max(0.001);
                 let mbps = (done.total_size as f64 / (1024.0 * 1024.0)) / secs;
-                return Ok((
-                    received,
-                    Some((
-                        true,
-                        saved.clone(),
-                        format!(
+                return Ok(ChunkApplyOutcome {
+                    received_bytes: received,
+                    completion: Some(TransferCompletion {
+                        ok: true,
+                        saved_path: saved,
+                        message: format!(
                             "已接收 {}（SHA-256 校验通过，{:.1} MB/s）",
                             done.file_name, mbps
                         ),
-                    )),
-                ));
+                    }),
+                });
             } else {
                 let _ = fs::remove_file(&done.part_path);
-                return Ok((
-                    received,
-                    Some((false, String::new(), "SHA-256 完整性校验失败，文件已丢弃".into())),
-                ));
+                return Ok(ChunkApplyOutcome {
+                    received_bytes: received,
+                    completion: Some(TransferCompletion {
+                        ok: false,
+                        saved_path: String::new(),
+                        message: "SHA-256 完整性校验失败，文件已丢弃".into(),
+                    }),
+                });
             }
         }
 
-        Ok((received, None))
+        Ok(ChunkApplyOutcome {
+            received_bytes: received,
+            completion: None,
+        })
     }
 
     pub fn on_cancel(&mut self, transfer_id: u64) {
         if let Some(inc) = self.active.remove(&transfer_id) {
-            drop(inc.file);
+            drop(inc.writer);
             let _ = fs::remove_file(&inc.part_path);
         }
     }
@@ -231,7 +266,7 @@ impl IncomingTransferManager {
 impl Drop for IncomingTransferManager {
     fn drop(&mut self) {
         for (_, inc) in self.active.drain() {
-            drop(inc.file);
+            drop(inc.writer);
             let _ = fs::remove_file(&inc.part_path);
         }
     }

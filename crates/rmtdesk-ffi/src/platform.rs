@@ -2,12 +2,53 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::PathBuf;
 use std::ptr;
 
-use rmtdesk_proto::session::MonitorInfo;
+use rmtdesk_proto::session::{MonitorInfo, ALL_MONITORS_INDEX};
 
 use crate::{sys, FfiError};
 
 pub fn init_dpi_awareness() {
     unsafe { sys::rmtdesk_init_dpi_awareness() };
+}
+
+pub fn virtual_screen_rect() -> MonitorInfo {
+    let (mut left, mut top, mut width, mut height) = (0i32, 0i32, 1920i32, 1080i32);
+    unsafe { sys::rmtdesk_get_virtual_screen(&mut left, &mut top, &mut width, &mut height) };
+    MonitorInfo {
+        index: ALL_MONITORS_INDEX,
+        name: "全部屏幕（全景联合视图）".to_string(),
+        left,
+        top,
+        width: width.max(1) as u32,
+        height: height.max(1) as u32,
+        is_primary: false,
+    }
+}
+
+pub fn activate_existing_window(title_substring: &str) -> bool {
+    let Ok(cstr) = CString::new(title_substring) else {
+        return false;
+    };
+    unsafe { sys::rmtdesk_activate_existing_window(cstr.as_ptr()) != 0 }
+}
+
+pub fn show_error_dialog(title: &str, message: &str) {
+    let t = CString::new(title).unwrap_or_else(|_| CString::new("RMTDesk").unwrap());
+    let m = CString::new(message).unwrap_or_else(|_| CString::new("Unexpected error").unwrap());
+    unsafe { sys::rmtdesk_show_error_dialog(t.as_ptr(), m.as_ptr()) };
+}
+
+pub fn pick_file_to_send() -> Option<PathBuf> {
+    let mut buf = [0 as c_char; 1024];
+    let rc = unsafe { sys::rmtdesk_pick_file_utf8(buf.as_mut_ptr(), buf.len() as u32) };
+    if rc == 0 {
+        let s = unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        if !s.is_empty() {
+            return Some(PathBuf::from(s));
+        }
+    }
+    None
 }
 
 pub fn enum_monitors() -> Vec<MonitorInfo> {
@@ -160,6 +201,11 @@ mod tests {
         init_dpi_awareness();
         let mons = enum_monitors();
         assert!(!mons.is_empty(), "should detect at least one monitor");
+        let vrect = virtual_screen_rect();
+        assert!(vrect.width > 0 && vrect.height > 0);
+        let cap_all = DesktopCapturer::new(ALL_MONITORS_INDEX).expect("create all-monitors capturer");
+        let (aw, ah) = cap_all.dimensions();
+        assert!(aw > 0 && ah > 0);
         let mut cap = DesktopCapturer::new(0).expect("create capturer");
         let (w, h) = cap.dimensions();
         assert!(w > 0 && h > 0);

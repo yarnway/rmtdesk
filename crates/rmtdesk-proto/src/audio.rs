@@ -1,5 +1,5 @@
-/// Lightweight, ultra-low-latency Stereo IMA-ADPCM 4:1 audio codec (0.05 ms/frame)
-/// with DTX digital silence suppression for zero idle bandwidth.
+//! Lightweight, ultra-low-latency Stereo IMA-ADPCM 4:1 audio codec (0.05 ms/frame)
+//! with DTX digital silence suppression for zero idle bandwidth.
 
 const INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
 

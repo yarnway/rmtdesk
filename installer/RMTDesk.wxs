@@ -6,6 +6,8 @@
     <MajorUpgrade Schedule="afterInstallInitialize"
                   DowngradeErrorMessage="已安装更高版本的 RMTDesk 远程桌面。请使用相同或更新版本的安装程序。"/>
     <MediaTemplate EmbedCab="yes"/>
+    <Icon Id="AppIcon.ico" SourceFile="installer\rmtdesk.ico"/>
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico"/>
     <Property Id="INSTALLFOLDER">
       <RegistrySearch Id="PreviousDirectory" Root="HKCU" Key="Software\RMTDesk\Installer" Name="Directory" Type="raw" Win64="yes"/>
     </Property>
@@ -22,7 +24,7 @@
     <DirectoryRef Id="INSTALLFOLDER">
       <Component Id="StartMenuShortcut" Guid="D8A31F44-6B29-4E51-91C7-3B58E2A04F19" Win64="yes">
         <Shortcut Id="StartMenuLink" Directory="ProgramMenuFolder" Name="RMTDesk 远程桌面"
-                  Target="[INSTALLFOLDER]rmtdesk-client.exe" WorkingDirectory="INSTALLFOLDER"/>
+                  Target="[INSTALLFOLDER]rmtdesk-client.exe" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon.ico"/>
         <RegistryValue Root="HKCU" Key="Software\RMTDesk\Installer" Name="Shortcut" Type="integer" Value="1" KeyPath="yes"/>
         <RegistryValue Root="HKCU" Key="Software\RMTDesk\Installer" Name="Directory" Type="string" Value="[INSTALLFOLDER]"/>
       </Component>

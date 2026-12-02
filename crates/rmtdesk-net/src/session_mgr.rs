@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rand::RngCore;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
@@ -17,39 +17,141 @@ use rmtdesk_ffi::codec::{H264Decoder, H264Encoder};
 use rmtdesk_ffi::input::InputInjector;
 use rmtdesk_ffi::platform::{
     clipboard_get_text, clipboard_sequence, clipboard_set_text, computer_name, enum_monitors,
+    virtual_screen_rect,
 };
 use rmtdesk_ffi::FfiError;
 use rmtdesk_proto::audio::{decode_stereo_adpcm, encode_stereo_adpcm, is_silent_pcm};
 use rmtdesk_proto::crypto::{build_handshake_transcript, EphemeralKeyPair, SessionCipher};
 use rmtdesk_proto::identity::{verify_device_signature, DeviceId, DeviceIdentity};
 use rmtdesk_proto::invite::{AuthGrantKind, InviteManager, ReconnectGrant};
+use rmtdesk_proto::now_ms;
 use rmtdesk_proto::session::{
     HandshakeMsg, InputEvent, MonitorInfo, NetworkFeedback, QualityPreset, SessionMsg, VideoCodec,
+    ALL_MONITORS_INDEX,
 };
 use rmtdesk_proto::signaling::{ActiveTransportKind, OsKind, TransportPreference};
 
 use crate::abr::AbrController;
 use crate::file_transfer::{
-    compute_file_sha256, default_receive_dir, FileTransferProgress, IncomingTransferManager,
-    TransferStatus, FILE_CHUNK_SIZE,
+    compute_file_sha256, default_receive_dir, ChunkApplyOutcome, FileTransferProgress,
+    IncomingTransferManager, TransferCompletion, TransferStatus, FILE_CHUNK_SIZE,
 };
 use crate::signaling_client::{prepare_udp_endpoints, IncomingPairInfo, SignalingClient};
-use crate::transport::{establish_peer_link, EncryptedTransport, TransportSender};
+use crate::transport::{
+    establish_peer_link, EncryptedTransport, PeerLinkParams, TransportSender,
+};
 use crate::NetError;
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 #[derive(Debug, Clone, Copy)]
 pub enum CaptureSource {
     /// Capture real OS monitor via DXGI/GDI (Windows) or ScreenCaptureKit/CGDisplay (macOS)
     Native,
-    /// Animated synthetic desktop surface for automated E2E CI testing without interactive display
+    /// Single animated synthetic desktop surface for automated E2E CI testing without interactive display
     Synthetic { width: u32, height: u32 },
+    /// Dual-display synthetic desktop (Primary 1920x1080 + Secondary 1280x720) for multi-monitor E2E tests
+    SyntheticDual,
+}
+
+fn enumerate_source_monitors(source: CaptureSource) -> Vec<MonitorInfo> {
+    match source {
+        CaptureSource::Native => {
+            let m = enum_monitors();
+            if m.is_empty() {
+                vec![MonitorInfo {
+                    index: 0,
+                    name: "Primary Display".into(),
+                    left: 0,
+                    top: 0,
+                    width: 1280,
+                    height: 720,
+                    is_primary: true,
+                }]
+            } else {
+                m
+            }
+        }
+        CaptureSource::Synthetic { width, height } => vec![MonitorInfo {
+            index: 0,
+            name: "Synthetic-Display".into(),
+            left: 0,
+            top: 0,
+            width,
+            height,
+            is_primary: true,
+        }],
+        CaptureSource::SyntheticDual => vec![
+            MonitorInfo {
+                index: 0,
+                name: "Primary-1080p".into(),
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 1080,
+                is_primary: true,
+            },
+            MonitorInfo {
+                index: 1,
+                name: "Secondary-720p".into(),
+                left: 1920,
+                top: 0,
+                width: 1280,
+                height: 720,
+                is_primary: false,
+            },
+        ],
+    }
+}
+
+fn resolve_monitor_rect(
+    source: CaptureSource,
+    monitors: &[MonitorInfo],
+    active_monitor: u32,
+) -> MonitorInfo {
+    if active_monitor == ALL_MONITORS_INDEX {
+        if matches!(source, CaptureSource::Native) {
+            return virtual_screen_rect();
+        }
+        let min_l = monitors.iter().map(|m| m.left).min().unwrap_or(0);
+        let min_t = monitors.iter().map(|m| m.top).min().unwrap_or(0);
+        let max_r = monitors
+            .iter()
+            .map(|m| m.left + m.width as i32)
+            .max()
+            .unwrap_or(1920);
+        let max_b = monitors
+            .iter()
+            .map(|m| m.top + m.height as i32)
+            .max()
+            .unwrap_or(1080);
+        return MonitorInfo {
+            index: ALL_MONITORS_INDEX,
+            name: "全部屏幕（全景联合视图）".into(),
+            left: min_l,
+            top: min_t,
+            width: (max_r - min_l).max(64) as u32,
+            height: (max_b - min_t).max(64) as u32,
+            is_primary: false,
+        };
+    }
+    monitors
+        .get(active_monitor as usize)
+        .or_else(|| monitors.first())
+        .cloned()
+        .unwrap_or_else(virtual_screen_rect)
+}
+
+fn normalize_monitor_index(idx: u32, monitors: &[MonitorInfo]) -> u32 {
+    if idx == ALL_MONITORS_INDEX {
+        if monitors.len() > 1 {
+            ALL_MONITORS_INDEX
+        } else {
+            0
+        }
+    } else if (idx as usize) < monitors.len() {
+        idx
+    } else {
+        0
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -94,6 +196,7 @@ pub struct HostSessionStats {
     pub encoder_hardware: bool,
     pub encoder_name: String,
     pub active_monitor: u32,
+    pub monitors: Vec<MonitorInfo>,
 }
 
 #[derive(Debug)]
@@ -158,15 +261,15 @@ pub async fn run_host_session(
     mut ctrl_rx: mpsc::Receiver<HostControlCmd>,
 ) -> Result<(), NetError> {
     let (udp_sock, _local_eps, _pub) = prepare_udp_endpoints(pair.server_udp).await?;
-    let mut raw_link = establish_peer_link(
-        pair.session_id,
-        true,
-        pair.transport_pref,
-        udp_sock,
-        &pair.peer_endpoints,
-        pair.server_tcp,
-        pair.server_udp,
-    )
+    let mut raw_link = establish_peer_link(PeerLinkParams {
+        session_id: pair.session_id,
+        is_host: true,
+        pref: pair.transport_pref,
+        local_udp_socket: udp_sock,
+        peer_endpoints: &pair.peer_endpoints,
+        server_tcp: pair.server_tcp,
+        server_udp: pair.server_udp,
+    })
     .await?;
 
     // 1. Cryptographic E2E Handshake (Ed25519 identity proof + X25519 ECDH)
@@ -266,33 +369,7 @@ pub async fn run_host_session(
         }
     };
 
-    let monitors = match config.capture_source {
-        CaptureSource::Native => {
-            let m = enum_monitors();
-            if m.is_empty() {
-                vec![MonitorInfo {
-                    index: 0,
-                    name: "Primary".into(),
-                    left: 0,
-                    top: 0,
-                    width: 1280,
-                    height: 720,
-                    is_primary: true,
-                }]
-            } else {
-                m
-            }
-        }
-        CaptureSource::Synthetic { width, height } => vec![MonitorInfo {
-            index: 0,
-            name: "Synthetic-Display".into(),
-            left: 0,
-            top: 0,
-            width,
-            height,
-            is_primary: true,
-        }],
-    };
+    let mut monitors = enumerate_source_monitors(config.capture_source);
 
     if grant_kind != AuthGrantKind::ReconnectToken {
         sender
@@ -371,9 +448,7 @@ pub async fn run_host_session(
         return Ok(());
     }
 
-    let mut active_monitor = decision
-        .monitor_index
-        .min(monitors.len().saturating_sub(1) as u32);
+    let mut active_monitor = normalize_monitor_index(decision.monitor_index, &monitors);
     let mut allow_control = decision.allow_control;
     let allow_audio = Arc::new(AtomicBool::new(
         decision.allow_audio && !matches!(config.audio_source, AudioSource::Disabled),
@@ -391,7 +466,8 @@ pub async fn run_host_session(
 
     let mut input_injector = if config.inject_os_input {
         let mut inj = InputInjector::new()?;
-        inj.set_monitor(&monitors[active_monitor as usize]);
+        let active_rect = resolve_monitor_rect(config.capture_source, &monitors, active_monitor);
+        inj.set_monitor(&active_rect);
         inj.set_enabled(allow_control);
         Some(inj)
     } else {
@@ -454,11 +530,12 @@ pub async fn run_host_session(
         .await?;
 
     let mut abr = AbrController::new(requested_quality);
+    let initial_rect = resolve_monitor_rect(config.capture_source, &monitors, active_monitor);
     let mut stats = HostSessionStats {
         viewer_id: pair.from_device_id,
         transport: transport_kind,
-        width: monitors[active_monitor as usize].width,
-        height: monitors[active_monitor as usize].height,
+        width: initial_rect.width,
+        height: initial_rect.height,
         fps: 0.0,
         bitrate_mbps: abr.current_bitrate() as f32 / 1_000_000.0,
         allow_control,
@@ -466,6 +543,7 @@ pub async fn run_host_session(
         encoder_hardware,
         encoder_name,
         active_monitor,
+        monitors: monitors.clone(),
     };
     let _ = event_tx.send(HostEvent::SharingStarted(stats.clone())).await;
 
@@ -518,6 +596,7 @@ pub async fn run_host_session(
                 stats.allow_control = allow_control;
                 stats.allow_audio = allow_audio.load(Ordering::Relaxed);
                 stats.active_monitor = active_monitor;
+                stats.monitors = monitors.clone();
                 frames_in_window = 0;
                 bytes_in_window = 0;
                 let _ = event_tx.try_send(HostEvent::StatsUpdated(stats.clone()));
@@ -534,17 +613,21 @@ pub async fn run_host_session(
                         allow_audio.store(en, Ordering::Relaxed);
                     }
                     Some(HostControlCmd::SwitchMonitor(idx)) => {
-                        if (idx as usize) < monitors.len() {
-                            active_monitor = idx;
-                            if let Some(ref mut inj) = input_injector {
-                                inj.set_monitor(&monitors[idx as usize]);
-                            }
-                            let _ = cap_cmd_tx.send(CaptureThreadCmd::SwitchMonitor(idx));
-                            let _ = sender.send_control(&SessionMsg::MonitorSwitched {
-                                monitor_index: idx,
-                                monitors: monitors.clone(),
-                            }).await;
+                        monitors = enumerate_source_monitors(config.capture_source);
+                        let target = normalize_monitor_index(idx, &monitors);
+                        active_monitor = target;
+                        if let Some(ref mut inj) = input_injector {
+                            let rect = resolve_monitor_rect(config.capture_source, &monitors, target);
+                            inj.set_monitor(&rect);
                         }
+                        let _ = cap_cmd_tx.send(CaptureThreadCmd::SwitchMonitor(target));
+                        stats.active_monitor = target;
+                        stats.monitors = monitors.clone();
+                        let _ = event_tx.try_send(HostEvent::StatsUpdated(stats.clone()));
+                        let _ = sender.send_control(&SessionMsg::MonitorSwitched {
+                            monitor_index: target,
+                            monitors: monitors.clone(),
+                        }).await;
                     }
                     Some(HostControlCmd::Stop(reason)) => {
                         explicit_end = true;
@@ -589,17 +672,40 @@ pub async fn run_host_session(
                         let _ = sender.send_control(&SessionMsg::QualityApplied { quality: q, ok: true }).await;
                     }
                     Ok(SessionMsg::SwitchMonitor(idx)) => {
-                        if (idx as usize) < monitors.len() {
-                            active_monitor = idx;
-                            if let Some(ref mut inj) = input_injector {
-                                inj.set_monitor(&monitors[idx as usize]);
-                            }
-                            let _ = cap_cmd_tx.send(CaptureThreadCmd::SwitchMonitor(idx));
-                            let _ = sender.send_control(&SessionMsg::MonitorSwitched {
-                                monitor_index: idx,
-                                monitors: monitors.clone(),
-                            }).await;
+                        monitors = enumerate_source_monitors(config.capture_source);
+                        let target = normalize_monitor_index(idx, &monitors);
+                        active_monitor = target;
+                        if let Some(ref mut inj) = input_injector {
+                            let rect = resolve_monitor_rect(config.capture_source, &monitors, target);
+                            inj.set_monitor(&rect);
                         }
+                        let _ = cap_cmd_tx.send(CaptureThreadCmd::SwitchMonitor(target));
+                        stats.active_monitor = target;
+                        stats.monitors = monitors.clone();
+                        let _ = event_tx.try_send(HostEvent::StatsUpdated(stats.clone()));
+                        let _ = sender.send_control(&SessionMsg::MonitorSwitched {
+                            monitor_index: target,
+                            monitors: monitors.clone(),
+                        }).await;
+                    }
+                    Ok(SessionMsg::RefreshMonitors) => {
+                        monitors = enumerate_source_monitors(config.capture_source);
+                        let target = normalize_monitor_index(active_monitor, &monitors);
+                        if target != active_monitor {
+                            active_monitor = target;
+                            let _ = cap_cmd_tx.send(CaptureThreadCmd::SwitchMonitor(target));
+                        }
+                        if let Some(ref mut inj) = input_injector {
+                            let rect = resolve_monitor_rect(config.capture_source, &monitors, active_monitor);
+                            inj.set_monitor(&rect);
+                        }
+                        stats.active_monitor = active_monitor;
+                        stats.monitors = monitors.clone();
+                        let _ = event_tx.try_send(HostEvent::StatsUpdated(stats.clone()));
+                        let _ = sender.send_control(&SessionMsg::MonitorSwitched {
+                            monitor_index: active_monitor,
+                            monitors: monitors.clone(),
+                        }).await;
                     }
                     Ok(SessionMsg::ClipboardText(text)) => {
                         if allow_control && config.inject_os_input && text != last_remote_clip {
@@ -636,16 +742,22 @@ pub async fn run_host_session(
                     }
                     Ok(SessionMsg::FileChunk { transfer_id, offset, data }) => {
                         match file_rx_mgr.on_chunk(transfer_id, offset, &data) {
-                            Ok((received, None)) => {
+                            Ok(ChunkApplyOutcome {
+                                received_bytes,
+                                completion: None,
+                            }) => {
                                 let _ = sender.send_control(&SessionMsg::FileAck {
                                     transfer_id,
-                                    received_bytes: received,
+                                    received_bytes,
                                 }).await;
                             }
-                            Ok((received, Some((ok, saved_path, message)))) => {
+                            Ok(ChunkApplyOutcome {
+                                received_bytes,
+                                completion: Some(TransferCompletion { ok, saved_path, message }),
+                            }) => {
                                 let _ = sender.send_control(&SessionMsg::FileAck {
                                     transfer_id,
-                                    received_bytes: received,
+                                    received_bytes,
                                 }).await;
                                 let _ = sender.send_control(&SessionMsg::FileComplete {
                                     transfer_id,
@@ -794,8 +906,23 @@ fn host_capture_encode_thread(
     mut enc_info_notify: Option<oneshot::Sender<(bool, String)>>,
 ) {
     let mut capturer = match source {
-        CaptureSource::Native => DesktopCapturer::new(monitor_index).ok(),
-        CaptureSource::Synthetic { .. } => None,
+        CaptureSource::Native => DesktopCapturer::new(monitor_index).ok().inspect(|c| {
+            let (cw, ch) = c.dimensions();
+            info!(monitor_index, backend = ?c.backend(), cw, ch, "native desktop capturer ready");
+        }),
+        CaptureSource::Synthetic { .. } | CaptureSource::SyntheticDual => None,
+    };
+
+    let synthetic_dims = |mon_idx: u32| -> (u32, u32) {
+        match source {
+            CaptureSource::Synthetic { width, height } => (width, height),
+            CaptureSource::SyntheticDual => {
+                let mons = enumerate_source_monitors(source);
+                let rect = resolve_monitor_rect(source, &mons, mon_idx);
+                (rect.width, rect.height)
+            }
+            CaptureSource::Native => (1280, 720),
+        }
     };
 
     let (mut src_w, mut src_h) = match source {
@@ -803,7 +930,9 @@ fn host_capture_encode_thread(
             .as_ref()
             .map(DesktopCapturer::dimensions)
             .unwrap_or((1280, 720)),
-        CaptureSource::Synthetic { width, height } => (width, height),
+        CaptureSource::Synthetic { .. } | CaptureSource::SyntheticDual => {
+            synthetic_dims(monitor_index)
+        }
     };
 
     let (mut enc_w, mut enc_h) = preset.fit_dimensions(src_w, src_h);
@@ -833,7 +962,9 @@ fn host_capture_encode_thread(
     }
 
     let mut synthetic_buf = match source {
-        CaptureSource::Synthetic { width, height } => vec![0u8; (width * height * 4) as usize],
+        CaptureSource::Synthetic { .. } | CaptureSource::SyntheticDual => {
+            vec![0u8; (src_w * src_h * 4) as usize]
+        }
         CaptureSource::Native => Vec::new(),
     };
 
@@ -867,18 +998,45 @@ fn host_capture_encode_thread(
                 }
                 CaptureThreadCmd::SwitchMonitor(idx) => {
                     monitor_index = idx;
-                    if matches!(source, CaptureSource::Native) {
-                        capturer = DesktopCapturer::new(monitor_index).ok();
-                        if let Some(ref c) = capturer {
-                            let (cw, ch) = c.dimensions();
-                            src_w = cw;
-                            src_h = ch;
+                    match source {
+                        CaptureSource::Native => {
+                            capturer = DesktopCapturer::new(monitor_index).ok();
+                            if let Some(ref c) = capturer {
+                                let (cw, ch) = c.dimensions();
+                                src_w = cw;
+                                src_h = ch;
+                                let (nw, nh) = preset.fit_dimensions(src_w, src_h);
+                                enc_w = nw;
+                                enc_h = nh;
+                                encoder = H264Encoder::new(
+                                    enc_w,
+                                    enc_h,
+                                    preset.max_fps(),
+                                    preset.bitrate_bps(),
+                                )
+                                .ok();
+                                force_key = true;
+                            }
+                        }
+                        CaptureSource::SyntheticDual => {
+                            let (nw_src, nh_src) = synthetic_dims(monitor_index);
+                            src_w = nw_src;
+                            src_h = nh_src;
+                            synthetic_buf.resize((src_w * src_h * 4) as usize, 0);
+                            synth_tick = 0;
                             let (nw, nh) = preset.fit_dimensions(src_w, src_h);
                             enc_w = nw;
                             enc_h = nh;
-                            encoder = H264Encoder::new(enc_w, enc_h, preset.max_fps(), preset.bitrate_bps()).ok();
+                            encoder = H264Encoder::new(
+                                enc_w,
+                                enc_h,
+                                preset.max_fps(),
+                                preset.bitrate_bps(),
+                            )
+                            .ok();
                             force_key = true;
                         }
+                        CaptureSource::Synthetic { .. } => {}
                     }
                 }
             }
@@ -944,15 +1102,15 @@ fn host_capture_encode_thread(
                     None
                 }
             }
-            CaptureSource::Synthetic { width, height } => {
-                draw_synthetic_frame(&mut synthetic_buf, width, height, synth_tick);
+            CaptureSource::Synthetic { .. } | CaptureSource::SyntheticDual => {
+                draw_synthetic_frame(&mut synthetic_buf, src_w, src_h, synth_tick);
                 synth_tick = synth_tick.wrapping_add(1);
                 if let Some(ref mut enc) = encoder {
                     match enc.encode_bgra(
                         &synthetic_buf,
-                        width,
-                        height,
-                        width * 4,
+                        src_w,
+                        src_h,
+                        src_w * 4,
                         ts_100ns,
                         force_key,
                     ) {
@@ -1001,32 +1159,37 @@ fn host_capture_encode_thread(
 }
 
 fn draw_synthetic_frame(bgra: &mut [u8], w: u32, h: u32, tick: u32) {
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+    let stride = w_usize * 4;
+    let bar_w = 120usize.min(w_usize);
     let bar_x = ((tick * 16) % (w.saturating_sub(120).max(1))) as usize;
-    for y in 0..h as usize {
-        let row = &mut bgra[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
-        let in_header = y < 96;
-        let in_bar_y = (16..80).contains(&y);
-        for x in 0..w as usize {
-            let i = x * 4;
-            if in_bar_y && x >= bar_x && x < bar_x + 120 {
-                row[i] = 220;
-                row[i + 1] = 238;
-                row[i + 2] = 90;
-                row[i + 3] = 255;
-            } else if in_header {
-                row[i] = 55;
-                row[i + 1] = 45;
-                row[i + 2] = 25;
-                row[i + 3] = 255;
+
+    // Initialize static checkerboard + header once on tick 0; subsequent ticks only repaint the 64px moving bar band.
+    if tick == 0 {
+        for y in 0..h_usize {
+            let row = &mut bgra[y * stride..(y + 1) * stride];
+            if y < 96 {
+                row.as_chunks_mut::<4>().0.fill([55, 45, 25, 255]);
             } else {
-                let checker = ((x / 64) + (y / 64)) % 2 == 0;
-                let v = if checker { 242 } else { 228 };
-                row[i] = v;
-                row[i + 1] = v;
-                row[i + 2] = v.saturating_sub(4);
-                row[i + 3] = 255;
+                let tile_y = y / 64;
+                for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let v = if ((x / 64) + tile_y) % 2 == 0 { 242 } else { 228 };
+                    *px = [v, v, v - 4, 255];
+                }
             }
         }
+    }
+
+    let y_end = 80usize.min(h_usize);
+    for y in 16usize.min(y_end)..y_end {
+        let row = &mut bgra[y * stride..(y + 1) * stride];
+        row.as_chunks_mut::<4>().0.fill([55, 45, 25, 255]);
+        let bx_end = (bar_x + bar_w).min(w_usize);
+        row[bar_x * 4..bx_end * 4]
+            .as_chunks_mut::<4>()
+            .0
+            .fill([220, 238, 90, 255]);
     }
 }
 
@@ -1079,6 +1242,7 @@ pub enum ViewerCmd {
     SendInput(InputEvent),
     SetQuality(QualityPreset),
     SwitchMonitor(u32),
+    RefreshMonitors,
     SetAudio { muted: bool, volume: f32 },
     SetAutoClipboard(bool),
     SendClipboard(String),
@@ -1121,19 +1285,18 @@ pub fn start_viewer_session(
     let (transfer_tx, transfer_rx) = watch::channel::<Option<FileTransferProgress>>(None);
 
     tokio::spawn(async move {
-        run_viewer_with_auto_reconnect(
+        let ctx = ViewerSessionCtx {
             signaling,
             target_id,
-            code,
-            quality,
-            transport_pref,
             play_audio_to_os,
-            cmd_rx,
+            audio_muted: Arc::new(AtomicBool::new(false)),
+            audio_vol_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            auto_clipboard: Arc::new(AtomicBool::new(true)),
             phase_tx,
             frame_tx,
             transfer_tx,
-        )
-        .await;
+        };
+        run_viewer_with_auto_reconnect(ctx, code, quality, transport_pref, cmd_rx).await;
     });
 
     ViewerHandle {
@@ -1142,6 +1305,27 @@ pub fn start_viewer_session(
         frame_rx,
         transfer_rx,
     }
+}
+
+struct ViewerSessionCtx {
+    signaling: Arc<SignalingClient>,
+    target_id: DeviceId,
+    play_audio_to_os: bool,
+    audio_muted: Arc<AtomicBool>,
+    audio_vol_bits: Arc<AtomicU32>,
+    auto_clipboard: Arc<AtomicBool>,
+    phase_tx: watch::Sender<ViewerPhase>,
+    frame_tx: watch::Sender<Option<DecodedVideoFrame>>,
+    transfer_tx: watch::Sender<Option<FileTransferProgress>>,
+}
+
+struct ViewerAttemptParams {
+    code: String,
+    reconnect_token_in: Option<[u8; 32]>,
+    quality: QualityPreset,
+    transport_pref: TransportPreference,
+    host_name: String,
+    reconnect_count: u32,
 }
 
 enum AttemptOutcome {
@@ -1155,64 +1339,43 @@ enum AttemptOutcome {
     FatalError(String),
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_viewer_with_auto_reconnect(
-    signaling: Arc<SignalingClient>,
-    target_id: DeviceId,
+    ctx: ViewerSessionCtx,
     initial_code: String,
     mut quality: QualityPreset,
     initial_pref: TransportPreference,
-    play_audio_to_os: bool,
     mut cmd_rx: mpsc::Receiver<ViewerCmd>,
-    phase_tx: watch::Sender<ViewerPhase>,
-    frame_tx: watch::Sender<Option<DecodedVideoFrame>>,
-    transfer_tx: watch::Sender<Option<FileTransferProgress>>,
 ) {
     let mut reconnect_token: Option<[u8; 32]> = None;
     let mut reconnect_count = 0u32;
     let mut saved_host_name = "远程主机".to_string();
-    let audio_muted = Arc::new(AtomicBool::new(false));
-    let audio_vol_bits = Arc::new(AtomicU32::new(1.0f32.to_bits()));
-    let auto_clipboard = Arc::new(AtomicBool::new(true));
 
     loop {
-        let pref = if reconnect_count == 0 {
-            initial_pref
-        } else if reconnect_count == 1 {
-            TransportPreference::AutoDirectFirst
-        } else if reconnect_count == 2 {
-            TransportPreference::UdpRelayFirst
-        } else {
-            TransportPreference::TcpRelayOnly
+        let pref = match reconnect_count {
+            0 => initial_pref,
+            1 => TransportPreference::AutoDirectFirst,
+            2 => TransportPreference::UdpRelayFirst,
+            _ => TransportPreference::TcpRelayOnly,
         };
 
-        let outcome = run_viewer_single_attempt(
-            Arc::clone(&signaling),
-            target_id,
-            if reconnect_token.is_some() {
+        let attempt = ViewerAttemptParams {
+            code: if reconnect_token.is_some() {
                 String::new()
             } else {
                 initial_code.clone()
             },
-            reconnect_token,
+            reconnect_token_in: reconnect_token,
             quality,
-            pref,
-            saved_host_name.clone(),
+            transport_pref: pref,
+            host_name: saved_host_name.clone(),
             reconnect_count,
-            play_audio_to_os,
-            Arc::clone(&audio_muted),
-            Arc::clone(&audio_vol_bits),
-            Arc::clone(&auto_clipboard),
-            &mut cmd_rx,
-            &phase_tx,
-            &frame_tx,
-            &transfer_tx,
-        )
-        .await;
+        };
+
+        let outcome = run_viewer_single_attempt(&ctx, attempt, &mut cmd_rx).await;
 
         match outcome {
             AttemptOutcome::UserOrPeerEnded(msg) | AttemptOutcome::FatalError(msg) => {
-                let _ = phase_tx.send(ViewerPhase::Ended(msg));
+                let _ = ctx.phase_tx.send(ViewerPhase::Ended(msg));
                 return;
             }
             AttemptOutcome::UnexpectedDrop {
@@ -1223,7 +1386,7 @@ async fn run_viewer_with_auto_reconnect(
             } => {
                 reconnect_count += 1;
                 if reconnect_count > 4 {
-                    let _ = phase_tx.send(ViewerPhase::Ended(format!(
+                    let _ = ctx.phase_tx.send(ViewerPhase::Ended(format!(
                         "网络中断且多次自动重连失败：{reason}"
                     )));
                     return;
@@ -1231,7 +1394,7 @@ async fn run_viewer_with_auto_reconnect(
                 reconnect_token = Some(tok);
                 quality = last_q;
                 saved_host_name = host_name;
-                let _ = phase_tx.send(ViewerPhase::Reconnecting {
+                let _ = ctx.phase_tx.send(ViewerPhase::Reconnecting {
                     attempt: reconnect_count,
                     reason: reason.clone(),
                 });
@@ -1248,7 +1411,7 @@ async fn run_viewer_with_auto_reconnect(
                         _ = &mut sleep => break,
                         cmd = cmd_rx.recv() => {
                             if matches!(cmd, Some(ViewerCmd::Disconnect) | None) {
-                                let _ = phase_tx.send(ViewerPhase::Ended("已取消重连".into()));
+                                let _ = ctx.phase_tx.send(ViewerPhase::Ended("已取消重连".into()));
                                 return;
                             }
                         }
@@ -1259,25 +1422,45 @@ async fn run_viewer_with_auto_reconnect(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_viewer_single_attempt(
-    signaling: Arc<SignalingClient>,
-    target_id: DeviceId,
-    code: String,
-    reconnect_token_in: Option<[u8; 32]>,
-    mut quality: QualityPreset,
-    transport_pref: TransportPreference,
-    mut host_name: String,
-    reconnect_count: u32,
-    play_audio_to_os: bool,
-    audio_muted: Arc<AtomicBool>,
-    audio_vol_bits: Arc<AtomicU32>,
-    auto_clipboard: Arc<AtomicBool>,
+async fn cancellable<F: std::future::Future>(
+    fut: F,
     cmd_rx: &mut mpsc::Receiver<ViewerCmd>,
-    phase_tx: &watch::Sender<ViewerPhase>,
-    frame_tx: &watch::Sender<Option<DecodedVideoFrame>>,
-    transfer_tx: &watch::Sender<Option<FileTransferProgress>>,
+) -> Option<F::Output> {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            out = &mut fut => return Some(out),
+            cmd = cmd_rx.recv() => {
+                if matches!(cmd, Some(ViewerCmd::Disconnect) | None) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+async fn run_viewer_single_attempt(
+    ctx: &ViewerSessionCtx,
+    params: ViewerAttemptParams,
+    cmd_rx: &mut mpsc::Receiver<ViewerCmd>,
 ) -> AttemptOutcome {
+    let ViewerAttemptParams {
+        code,
+        reconnect_token_in,
+        mut quality,
+        transport_pref,
+        mut host_name,
+        reconnect_count,
+    } = params;
+    let signaling = &ctx.signaling;
+    let target_id = ctx.target_id;
+    let play_audio_to_os = ctx.play_audio_to_os;
+    let audio_muted = &ctx.audio_muted;
+    let audio_vol_bits = &ctx.audio_vol_bits;
+    let auto_clipboard = &ctx.auto_clipboard;
+    let phase_tx = &ctx.phase_tx;
+    let frame_tx = &ctx.frame_tx;
+    let transfer_tx = &ctx.transfer_tx;
     let (server_tcp, server_udp) = match signaling.status() {
         crate::signaling_client::SignalingStatus::Online {
             server_tcp,
@@ -1299,20 +1482,24 @@ async fn run_viewer_single_attempt(
         }
     };
 
-    let (udp_sock, local_eps, _pub) = match prepare_udp_endpoints(server_udp).await {
-        Ok(v) => v,
-        Err(e) => return AttemptOutcome::FatalError(e.to_string()),
+    let (udp_sock, local_eps, _pub) = match cancellable(prepare_udp_endpoints(server_udp), cmd_rx).await {
+        Some(Ok(v)) => v,
+        Some(Err(e)) => return AttemptOutcome::FatalError(e.to_string()),
+        None => return AttemptOutcome::UserOrPeerEnded("已取消连接".into()),
     };
 
     if reconnect_token_in.is_none() {
         let _ = phase_tx.send(ViewerPhase::Connecting("正在与信令服务协商连接路径…".into()));
     }
-    let grant = match signaling
-        .request_pair(target_id, local_eps, transport_pref)
-        .await
+    let grant = match cancellable(
+        signaling.request_pair(target_id, local_eps, transport_pref),
+        cmd_rx,
+    )
+    .await
     {
-        Ok(g) => g,
-        Err(e) => {
+        Some(Ok(g)) => g,
+        None => return AttemptOutcome::UserOrPeerEnded("已取消连接".into()),
+        Some(Err(e)) => {
             if let Some(tok) = reconnect_token_in {
                 return AttemptOutcome::UnexpectedDrop {
                     reason: e.to_string(),
@@ -1330,19 +1517,23 @@ async fn run_viewer_single_attempt(
             "正在建立加密传输通道（P2P 直连探测中）…".into(),
         ));
     }
-    let mut raw_link = match establish_peer_link(
-        grant.session_id,
-        false,
-        grant.transport_pref,
-        udp_sock,
-        &grant.peer_endpoints,
-        server_tcp,
-        server_udp,
+    let mut raw_link = match cancellable(
+        establish_peer_link(PeerLinkParams {
+            session_id: grant.session_id,
+            is_host: false,
+            pref: grant.transport_pref,
+            local_udp_socket: udp_sock,
+            peer_endpoints: &grant.peer_endpoints,
+            server_tcp,
+            server_udp,
+        }),
+        cmd_rx,
     )
     .await
     {
-        Ok(l) => l,
-        Err(e) => {
+        Some(Ok(l)) => l,
+        None => return AttemptOutcome::UserOrPeerEnded("已取消连接".into()),
+        Some(Err(e)) => {
             if let Some(tok) = reconnect_token_in {
                 return AttemptOutcome::UnexpectedDrop {
                     reason: e.to_string(),
@@ -1368,9 +1559,10 @@ async fn run_viewer_single_attempt(
         return AttemptOutcome::FatalError(e.to_string());
     }
 
-    let server_hello = match raw_link.recv_handshake().await {
-        Ok(h) => h,
-        Err(e) => {
+    let server_hello = match cancellable(raw_link.recv_handshake(), cmd_rx).await {
+        Some(Ok(h)) => h,
+        None => return AttemptOutcome::UserOrPeerEnded("已取消连接".into()),
+        Some(Err(e)) => {
             if let Some(tok) = reconnect_token_in {
                 return AttemptOutcome::UnexpectedDrop {
                     reason: e.to_string(),
@@ -1526,14 +1718,16 @@ async fn run_viewer_single_attempt(
                 let ts_100ns = (ts_ms as i64).saturating_mul(10_000);
                 match decoder.decode_rgba(&data, ts_100ns) {
                     Ok(decoded) => {
-                        let decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                        let _ = dec_frame_tx.send(Some(DecodedVideoFrame {
-                            width: decoded.width,
-                            height: decoded.height,
-                            rgba: Arc::new(decoded.rgba.to_vec()),
-                            seq,
-                            decode_ms,
-                        }));
+                        if dec_frame_tx.receiver_count() > 0 {
+                            let decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                            let _ = dec_frame_tx.send(Some(DecodedVideoFrame {
+                                width: decoded.width,
+                                height: decoded.height,
+                                rgba: Arc::new(decoded.rgba.to_vec()),
+                                seq,
+                                decode_ms,
+                            }));
+                        }
                     }
                     Err(FfiError::NeedMoreInput) => {}
                     Err(e) => debug!(seq, "H.264 decode error: {e}"),
@@ -1544,8 +1738,8 @@ async fn run_viewer_single_attempt(
 
     // 4. Dedicated OS WASAPI Audio Playback thread
     let (audio_play_tx, audio_play_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
-    let muted_c = Arc::clone(&audio_muted);
-    let vol_c = Arc::clone(&audio_vol_bits);
+    let muted_c = Arc::clone(audio_muted);
+    let vol_c = Arc::clone(audio_vol_bits);
     let audio_thread = std::thread::Builder::new()
         .name("rmtdesk-viewer-audio".into())
         .spawn(move || {
@@ -1642,11 +1836,10 @@ async fn run_viewer_single_attempt(
                 let fps = frames_in_window as f32 / dt;
                 let mbps = (bytes_in_window as f32 * 8.0) / (dt * 1_000_000.0);
                 let total_expected = frames_in_window + seq_gaps_in_window;
-                let loss_permille = if total_expected > 0 {
-                    ((seq_gaps_in_window as u32 * 1000) / total_expected).min(1000) as u16
-                } else {
-                    0
-                };
+                let loss_permille = seq_gaps_in_window
+                    .saturating_mul(1000)
+                    .checked_div(total_expected)
+                    .map_or(0, |v| v.min(1000) as u16);
                 frames_in_window = 0;
                 bytes_in_window = 0;
                 seq_gaps_in_window = 0;
@@ -1683,6 +1876,9 @@ async fn run_viewer_single_attempt(
                     }
                     Some(ViewerCmd::SwitchMonitor(idx)) => {
                         let _ = sender.send_control(&SessionMsg::SwitchMonitor(idx)).await;
+                    }
+                    Some(ViewerCmd::RefreshMonitors) => {
+                        let _ = sender.send_control(&SessionMsg::RefreshMonitors).await;
                     }
                     Some(ViewerCmd::SetAudio { muted, volume }) => {
                         audio_muted.store(muted, Ordering::Relaxed);

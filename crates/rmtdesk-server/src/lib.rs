@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, info, warn};
 
 use rmtdesk_proto::identity::DeviceId;
+use rmtdesk_proto::now_ms;
 use rmtdesk_proto::signaling::{
     decode_udp_probe, encode_udp_probe, unwrap_udp_relay, wrap_udp_relay, ClientToServer, OsKind,
     ServerToClient, SignalingErrorCode, UdpProbePacket,
@@ -18,13 +19,6 @@ use rmtdesk_proto::signaling::{
 const MAX_SIGNALING_MSG: usize = 256 * 1024;
 const RELAY_WAIT_TIMEOUT: Duration = Duration::from_secs(25);
 const UDP_RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -59,8 +53,14 @@ struct RegisteredDevice {
     tx: mpsc::Sender<ServerToClient>,
     local_addrs: Vec<SocketAddr>,
     public_udp_addr: Option<SocketAddr>,
-    #[allow(dead_code)]
-    observed_tcp_ip: IpAddr,
+}
+
+struct RegisterRequest {
+    device_id: DeviceId,
+    os: OsKind,
+    local_addrs: Vec<SocketAddr>,
+    public_udp_addr: Option<SocketAddr>,
+    client_version: String,
 }
 
 impl RegisteredDevice {
@@ -305,11 +305,13 @@ async fn handle_tcp_connection(
                 state,
                 stream,
                 peer_addr,
-                device_id,
-                os,
-                local_addrs,
-                public_udp_addr,
-                client_version,
+                RegisterRequest {
+                    device_id,
+                    os,
+                    local_addrs,
+                    public_udp_addr,
+                    client_version,
+                },
             )
             .await;
         }
@@ -354,17 +356,19 @@ async fn handle_tcp_relay_bind(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_signaling_session(
     state: Arc<ServerState>,
     stream: TcpStream,
     peer_addr: SocketAddr,
-    device_id: DeviceId,
-    os: OsKind,
-    local_addrs: Vec<SocketAddr>,
-    public_udp_addr: Option<SocketAddr>,
-    client_version: String,
+    req: RegisterRequest,
 ) {
+    let RegisterRequest {
+        device_id,
+        os,
+        local_addrs,
+        public_udp_addr,
+        client_version,
+    } = req;
     let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::channel::<ServerToClient>(64);
 
@@ -378,7 +382,6 @@ async fn handle_signaling_session(
                 tx: tx.clone(),
                 local_addrs,
                 public_udp_addr,
-                observed_tcp_ip: peer_addr.ip(),
             },
         );
     }
@@ -410,14 +413,13 @@ async fn handle_signaling_session(
         }
     });
 
-    loop {
-        match tokio::time::timeout(
-            Duration::from_secs(75),
-            read_signal_msg::<_, ClientToServer>(&mut reader),
-        )
-        .await
-        {
-            Ok(Ok(msg)) => match msg {
+    while let Ok(Ok(msg)) = tokio::time::timeout(
+        Duration::from_secs(75),
+        read_signal_msg::<_, ClientToServer>(&mut reader),
+    )
+    .await
+    {
+        match msg {
                 ClientToServer::Ping { ts_ms } => {
                     let _ = tx.send(ServerToClient::Pong { ts_ms }).await;
                 }
@@ -508,8 +510,6 @@ async fn handle_signaling_session(
                     }
                 }
                 _ => {}
-            },
-            _ => break,
         }
     }
 

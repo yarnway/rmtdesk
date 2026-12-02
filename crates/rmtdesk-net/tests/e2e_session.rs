@@ -493,3 +493,149 @@ async fn e2e_udp_relay_and_tcp_relay_tiers_and_unattended_password() {
     viewer_sig.shutdown();
     server.shutdown();
 }
+
+#[tokio::test]
+async fn e2e_multi_monitor_switch_all_displays_and_refresh() {
+    let mut server = start_server(ServerConfig {
+        tcp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        udp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        auth_token: None,
+    })
+    .await
+    .expect("start local server");
+
+    let host_id = Arc::new(DeviceIdentity::generate());
+    let viewer_id = Arc::new(DeviceIdentity::generate());
+    let server_addr = server.tcp_addr.to_string();
+
+    let (host_sig, mut host_incoming) =
+        SignalingClient::connect(server_addr.clone(), None, host_id.device_id());
+    let (viewer_sig, _vi) = SignalingClient::connect(server_addr, None, viewer_id.device_id());
+    let viewer_sig = Arc::new(viewer_sig);
+
+    wait_online(&host_sig).await;
+    wait_online(&viewer_sig).await;
+
+    let invites = Arc::new(Mutex::new(InviteManager::new()));
+    let code = invites.lock().await.generate().code.clone();
+
+    let host_id_c = Arc::clone(&host_id);
+    let invites_c = Arc::clone(&invites);
+    tokio::spawn(async move {
+        let mut keep_ctrl_txs = Vec::new();
+        while let Some(pair) = host_incoming.recv().await {
+            let id = Arc::clone(&host_id_c);
+            let inv = Arc::clone(&invites_c);
+            let (ev_tx, _ev_rx) = mpsc::channel::<HostEvent>(32);
+            let (ctrl_tx, ctrl_rx) = mpsc::channel::<HostControlCmd>(16);
+            keep_ctrl_txs.push(ctrl_tx);
+            tokio::spawn(async move {
+                let _ = run_host_session(
+                    id,
+                    inv,
+                    pair,
+                    HostSessionConfig {
+                        capture_source: CaptureSource::SyntheticDual,
+                        audio_source: AudioSource::Disabled,
+                        file_receive_dir: std::env::temp_dir(),
+                        auto_clipboard: false,
+                        auto_accept: true,
+                        auto_accept_allow_control: true,
+                        auto_accept_allow_audio: false,
+                        inject_os_input: false,
+                    },
+                    ev_tx,
+                    ctrl_rx,
+                )
+                .await;
+            });
+        }
+    });
+
+    let mut viewer = start_viewer_session(
+        Arc::clone(&viewer_sig),
+        host_id.device_id(),
+        code,
+        QualityPreset::Balanced,
+        TransportPreference::AutoDirectFirst,
+        false,
+    );
+
+    // 1. Starts on Monitor 0 (1920x1080) and sees 2 monitors
+    let st0 = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if let ViewerPhase::Streaming(st) = viewer.phase_rx.borrow().clone() {
+                return st;
+            }
+            viewer.phase_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("viewer streaming");
+    assert_eq!(st0.monitors.len(), 2);
+    assert_eq!(st0.active_monitor, 0);
+
+    // Wait for initial 1920x1080 frame
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(f) = viewer.frame_rx.borrow().clone() {
+                if f.width == 1920 && f.height == 1080 {
+                    return;
+                }
+            }
+            viewer.frame_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("initial monitor 0 frame");
+
+    // 2. Switch to Monitor 1 (1280x720)
+    viewer.cmd_tx.send(ViewerCmd::SwitchMonitor(1)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(f) = viewer.frame_rx.borrow().clone() {
+                if f.width == 1280 && f.height == 720 {
+                    return;
+                }
+            }
+            viewer.frame_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("switched monitor 1 frame (1280x720)");
+
+    // 3. Switch to Panoramic All-Displays (3200x1080 -> fitted under 1920x1080 = 1920x648)
+    viewer
+        .cmd_tx
+        .send(ViewerCmd::SwitchMonitor(rmtdesk_proto::session::ALL_MONITORS_INDEX))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(f) = viewer.frame_rx.borrow().clone() {
+                if f.width == 1920 && f.height < 720 {
+                    return;
+                }
+            }
+            viewer.frame_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("panoramic all-displays frame");
+
+    // 4. RefreshMonitors keeps panoramic state & returns both displays
+    viewer.cmd_tx.send(ViewerCmd::RefreshMonitors).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    if let ViewerPhase::Streaming(st) = viewer.phase_rx.borrow().clone() {
+        assert_eq!(st.active_monitor, rmtdesk_proto::session::ALL_MONITORS_INDEX);
+        assert_eq!(st.monitors.len(), 2);
+    } else {
+        panic!("expected active streaming phase");
+    }
+
+    viewer.cmd_tx.send(ViewerCmd::Disconnect).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    host_sig.shutdown();
+    viewer_sig.shutdown();
+    server.shutdown();
+}

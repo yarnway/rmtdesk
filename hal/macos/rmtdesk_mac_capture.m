@@ -6,6 +6,7 @@
 
 struct RmtdeskCapturer {
     CGDirectDisplayID display_id;
+    int32_t capture_all;
     uint32_t width;
     uint32_t height;
     uint8_t* bgra;
@@ -16,10 +17,19 @@ RmtdeskCapturer* rmtdesk_capture_create(uint32_t monitor_index) {
     CGDirectDisplayID ids[16];
     uint32_t count = 0;
     if (CGGetActiveDisplayList(16, ids, &count) != kCGErrorSuccess || count == 0) return NULL;
-    if (monitor_index >= count) monitor_index = 0;
 
     RmtdeskCapturer* cap = (RmtdeskCapturer*)calloc(1, sizeof(RmtdeskCapturer));
     if (!cap) return NULL;
+    if (monitor_index == RMTDESK_MONITOR_ALL) {
+        int32_t vx = 0, vy = 0, vw = 1920, vh = 1080;
+        rmtdesk_get_virtual_screen(&vx, &vy, &vw, &vh);
+        cap->capture_all = 1;
+        cap->display_id = ids[0];
+        cap->width = (uint32_t)(vw > 0 ? vw : 1920);
+        cap->height = (uint32_t)(vh > 0 ? vh : 1080);
+        return cap;
+    }
+    if (monitor_index >= count) monitor_index = 0;
     cap->display_id = ids[monitor_index];
     cap->width = (uint32_t)CGDisplayPixelsWide(cap->display_id);
     cap->height = (uint32_t)CGDisplayPixelsHigh(cap->display_id);
@@ -49,7 +59,9 @@ int32_t rmtdesk_capture_frame(
     (void)timeout_ms;
     if (!cap || !out_bgra || !out_width || !out_height || !out_stride) return RMTDESK_ERR_INVALID_ARG;
 
-    CGImageRef image = CGDisplayCreateImage(cap->display_id);
+    CGImageRef image = cap->capture_all
+        ? CGWindowListCreateImage(CGRectInfinite, kCGWindowListOptionOnScreenOnly, kCGNullWindowID, kCGWindowImageDefault)
+        : CGDisplayCreateImage(cap->display_id);
     if (!image) return RMTDESK_ERR_PLATFORM;
 
     uint32_t w = (uint32_t)CGImageGetWidth(image);

@@ -160,12 +160,7 @@ impl ViewerInputTracker {
                             }
                         }
                     }
-                    Event::Key {
-                        key,
-                        pressed,
-                        repeat: _,
-                        ..
-                    } => {
+                    Event::Key { key, pressed, .. } => {
                         if key == Key::Escape && pressed {
                             // Local Escape releases remote input focus safely!
                             self.captured_focus = false;
