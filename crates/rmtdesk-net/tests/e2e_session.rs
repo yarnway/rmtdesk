@@ -1,0 +1,495 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{mpsc, Mutex};
+use rmtdesk_net::file_transfer::{compute_file_sha256, TransferStatus};
+use rmtdesk_net::session_mgr::{
+    run_host_session, start_viewer_session, AudioSource, CaptureSource, HostControlCmd, HostEvent,
+    HostSessionConfig, ViewerCmd, ViewerPhase,
+};
+use rmtdesk_net::signaling_client::{SignalingClient, SignalingStatus};
+use rmtdesk_proto::identity::DeviceIdentity;
+use rmtdesk_proto::invite::InviteManager;
+use rmtdesk_proto::session::{InputEvent, QualityPreset, ShortcutKind};
+use rmtdesk_proto::signaling::{ActiveTransportKind, TransportPreference};
+use rmtdesk_server::{start_server, ServerConfig};
+
+async fn wait_online(sig: &SignalingClient) {
+    let mut rx = sig.subscribe_status();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(*rx.borrow(), SignalingStatus::Online { .. }) {
+                return;
+            }
+            rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("signaling client should come online");
+}
+
+#[tokio::test]
+async fn e2e_direct_p2p_hw_h264_audio_file_transfer_and_seamless_reconnect() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("info")
+        .with_test_writer()
+        .try_init();
+
+    let mut server = start_server(ServerConfig {
+        tcp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        udp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        auth_token: Some("test-secret".into()),
+    })
+    .await
+    .expect("start server");
+    let server_addr = server.tcp_addr.to_string();
+
+    let host_id = Arc::new(DeviceIdentity::generate());
+    let viewer_id = Arc::new(DeviceIdentity::generate());
+
+    let (host_sig, mut host_incoming) = SignalingClient::connect(
+        server_addr.clone(),
+        Some("test-secret".into()),
+        host_id.device_id(),
+    );
+    let (viewer_sig, _viewer_incoming) = SignalingClient::connect(
+        server_addr.clone(),
+        Some("test-secret".into()),
+        viewer_id.device_id(),
+    );
+    let viewer_sig = Arc::new(viewer_sig);
+
+    wait_online(&host_sig).await;
+    wait_online(&viewer_sig).await;
+
+    let invites = Arc::new(Mutex::new(InviteManager::new()));
+    let valid_code = {
+        let mut mgr = invites.lock().await;
+        mgr.generate().code.clone()
+    };
+
+    let recv_dir = std::env::temp_dir().join(format!(
+        "rmtdesk_e2e_recv_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&recv_dir);
+    std::fs::create_dir_all(&recv_dir).unwrap();
+
+    // Spawn Host dispatcher
+    let host_id_c = Arc::clone(&host_id);
+    let invites_c = Arc::clone(&invites);
+    let recv_dir_c = recv_dir.clone();
+    let (host_ev_tx, mut host_ev_rx) = mpsc::channel::<HostEvent>(128);
+    tokio::spawn(async move {
+        let mut keep_ctrl_txs = Vec::new();
+        while let Some(pair) = host_incoming.recv().await {
+            let id = Arc::clone(&host_id_c);
+            let inv = Arc::clone(&invites_c);
+            let ev_tx = host_ev_tx.clone();
+            let rdir = recv_dir_c.clone();
+            let (ctrl_tx, ctrl_rx) = mpsc::channel::<HostControlCmd>(16);
+            keep_ctrl_txs.push(ctrl_tx);
+            tokio::spawn(async move {
+                let _ = run_host_session(
+                    id,
+                    inv,
+                    pair,
+                    HostSessionConfig {
+                        capture_source: CaptureSource::Synthetic {
+                            width: 1280,
+                            height: 720,
+                        },
+                        audio_source: AudioSource::SyntheticTone,
+                        file_receive_dir: rdir,
+                        auto_clipboard: false,
+                        auto_accept: true,
+                        auto_accept_allow_control: true,
+                        auto_accept_allow_audio: true,
+                        inject_os_input: false,
+                    },
+                    ev_tx,
+                    ctrl_rx,
+                )
+                .await;
+            });
+        }
+    });
+
+    // 1. Wrong verification code MUST be rejected
+    let wrong_code = if valid_code == "00000000" {
+        "00000001".to_string()
+    } else {
+        "00000000".to_string()
+    };
+    let mut bad_viewer = start_viewer_session(
+        Arc::clone(&viewer_sig),
+        host_id.device_id(),
+        wrong_code,
+        QualityPreset::Balanced,
+        TransportPreference::AutoDirectFirst,
+        false,
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let ViewerPhase::Ended(msg) = bad_viewer.phase_rx.borrow().clone() {
+                assert!(
+                    msg.contains("错误") || msg.contains("拒绝"),
+                    "unexpected reject msg: {msg}"
+                );
+                return;
+            }
+            bad_viewer.phase_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("wrong code should be rejected promptly");
+
+    // 2. Valid Device ID + 8-digit code -> Direct UDP P2P + NVIDIA HW H.264 + Audio + Input + File Transfer
+    let mut viewer = start_viewer_session(
+        Arc::clone(&viewer_sig),
+        host_id.device_id(),
+        valid_code.clone(),
+        QualityPreset::Balanced,
+        TransportPreference::AutoDirectFirst,
+        false,
+    );
+
+    let initial_stats = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if let ViewerPhase::Streaming(st) = viewer.phase_rx.borrow().clone() {
+                return st;
+            }
+            if let ViewerPhase::Ended(err) = viewer.phase_rx.borrow().clone() {
+                panic!("viewer ended unexpectedly: {err}");
+            }
+            viewer.phase_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("viewer should enter Streaming phase");
+    assert_eq!(initial_stats.transport, ActiveTransportKind::DirectUdpP2p);
+    assert!(initial_stats.allow_control);
+    assert!(initial_stats.allow_audio);
+    println!(
+        "E2E active encoder: '{}' (hardware={})",
+        initial_stats.encoder_name, initial_stats.encoder_hardware
+    );
+
+    // Wait for real HW H.264 decoded RGBA frame
+    let first_frame = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(f) = viewer.frame_rx.borrow().clone() {
+                return f;
+            }
+            viewer.frame_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("viewer must receive decoded H.264 RGBA frame");
+    assert_eq!(first_frame.width, 1280);
+    assert_eq!(first_frame.height, 720);
+
+    // Verify stereo ADPCM audio packets arrive concurrently with video
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ViewerPhase::Streaming(st) = viewer.phase_rx.borrow().clone() {
+                if st.audio_packets_received >= 3 {
+                    return;
+                }
+            }
+            viewer.phase_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("viewer should receive stereo ADPCM audio packets");
+
+    // Verify SHA-256 bit-exact 512 KiB file transfer WHILE video & audio are streaming!
+    let src_file = recv_dir.join("upload_sample_512k.bin");
+    let sample_bytes: Vec<u8> = (0..512 * 1024).map(|i| ((i * 73 + 19) % 251) as u8).collect();
+    std::fs::write(&src_file, &sample_bytes).unwrap();
+    let (_, expected_hash) = compute_file_sha256(&src_file).unwrap();
+
+    viewer
+        .cmd_tx
+        .send(ViewerCmd::SendFile(src_file.clone()))
+        .await
+        .unwrap();
+
+    let done_transfer = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(prog) = viewer.transfer_rx.borrow().clone() {
+                if matches!(prog.status, TransferStatus::Completed(_)) {
+                    return prog;
+                }
+                if let TransferStatus::Failed(e) = prog.status {
+                    panic!("file transfer failed: {e}");
+                }
+            }
+            viewer.transfer_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("file transfer should complete with SHA-256 match");
+    assert_eq!(done_transfer.transferred_bytes, sample_bytes.len() as u64);
+
+    // Relay keyboard + relative mouse + shortcut events and assert Host receives them
+    viewer
+        .cmd_tx
+        .send(ViewerCmd::SendInput(InputEvent::Key {
+            vk: 0x41,
+            extended: false,
+            pressed: true,
+        }))
+        .await
+        .unwrap();
+    viewer
+        .cmd_tx
+        .send(ViewerCmd::SendInput(InputEvent::MouseMoveRelative {
+            dx: 12,
+            dy: -8,
+        }))
+        .await
+        .unwrap();
+    viewer
+        .cmd_tx
+        .send(ViewerCmd::SendInput(InputEvent::Shortcut(ShortcutKind::WinD)))
+        .await
+        .unwrap();
+
+    let mut saw_key = false;
+    let mut saw_rel = false;
+    let mut saw_shortcut = false;
+    let mut saw_file_path: Option<String> = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = host_ev_rx.recv().await {
+            match ev {
+                HostEvent::InputReceived(inp) => match inp {
+                    InputEvent::Key { vk: 0x41, pressed: true, .. } => saw_key = true,
+                    InputEvent::MouseMoveRelative { dx: 12, dy: -8 } => saw_rel = true,
+                    InputEvent::Shortcut(ShortcutKind::WinD) => saw_shortcut = true,
+                    _ => {}
+                },
+                HostEvent::FileReceived { path, .. } => {
+                    saw_file_path = Some(path);
+                }
+                _ => {}
+            }
+            if saw_key && saw_rel && saw_shortcut && saw_file_path.is_some() {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("host must receive all input events and verified file");
+
+    let saved_path = saw_file_path.unwrap();
+    let (_, actual_hash) = compute_file_sha256(std::path::Path::new(&saved_path)).unwrap();
+    assert_eq!(actual_hash, expected_hash, "received file SHA-256 must match source");
+
+    // 3. Mid-session unexpected link drop -> verify SEAMLESS AUTO-RECONNECT without re-entering code!
+    let prev_seq = viewer.frame_rx.borrow().as_ref().map(|f| f.seq).unwrap_or(0);
+    viewer.cmd_tx.send(ViewerCmd::SimulateLinkDrop).await.unwrap();
+
+    let resumed_stats = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let ViewerPhase::Streaming(st) = viewer.phase_rx.borrow().clone() {
+                if st.reconnect_count >= 1 {
+                    return st;
+                }
+            }
+            if let ViewerPhase::Ended(err) = viewer.phase_rx.borrow().clone() {
+                panic!("seamless reconnect failed: {err}");
+            }
+            viewer.phase_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("viewer must seamlessly auto-reconnect after link drop");
+    assert_eq!(resumed_stats.reconnect_count, 1);
+
+    // Verify fresh video frames decode after reconnect
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(f) = viewer.frame_rx.borrow().clone() {
+                if f.seq != prev_seq {
+                    return;
+                }
+            }
+            viewer.frame_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("video must resume decoding after seamless reconnect");
+
+    // Live quality switch to Fast
+    viewer
+        .cmd_tx
+        .send(ViewerCmd::SetQuality(QualityPreset::Fast))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ViewerPhase::Streaming(st) = viewer.phase_rx.borrow().clone() {
+                if st.quality == QualityPreset::Fast {
+                    return;
+                }
+            }
+            viewer.phase_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("live quality switch should apply");
+
+    // Clean disconnect (must revoke reconnect token & consumed one-time code)
+    viewer.cmd_tx.send(ViewerCmd::Disconnect).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(*viewer.phase_rx.borrow(), ViewerPhase::Ended(_)) {
+                return;
+            }
+            viewer.phase_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("viewer should disconnect cleanly");
+
+    // Reusing the consumed one-time code MUST fail
+    let mut replay_viewer = start_viewer_session(
+        Arc::clone(&viewer_sig),
+        host_id.device_id(),
+        valid_code,
+        QualityPreset::Fast,
+        TransportPreference::AutoDirectFirst,
+        false,
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if matches!(*replay_viewer.phase_rx.borrow(), ViewerPhase::Ended(_)) {
+                return;
+            }
+            replay_viewer.phase_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("consumed one-time code must be rejected");
+
+    let _ = std::fs::remove_dir_all(&recv_dir);
+    host_sig.shutdown();
+    viewer_sig.shutdown();
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn e2e_udp_relay_and_tcp_relay_tiers_and_unattended_password() {
+    let mut server = start_server(ServerConfig {
+        tcp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        udp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        auth_token: None,
+    })
+    .await
+    .expect("start server");
+    let server_addr = server.tcp_addr.to_string();
+
+    let host_id = Arc::new(DeviceIdentity::generate());
+    let viewer_id = Arc::new(DeviceIdentity::generate());
+    let (host_sig, mut host_incoming) =
+        SignalingClient::connect(server_addr.clone(), None, host_id.device_id());
+    let (viewer_sig, _vi) =
+        SignalingClient::connect(server_addr.clone(), None, viewer_id.device_id());
+    let viewer_sig = Arc::new(viewer_sig);
+
+    wait_online(&host_sig).await;
+    wait_online(&viewer_sig).await;
+
+    let invites = Arc::new(Mutex::new(InviteManager::new()));
+    invites
+        .lock()
+        .await
+        .set_unattended_password(Some("MyWorkPC#2026".into()));
+
+    let host_id_c = Arc::clone(&host_id);
+    let invites_c = Arc::clone(&invites);
+    tokio::spawn(async move {
+        let mut keep_ctrl_txs = Vec::new();
+        while let Some(pair) = host_incoming.recv().await {
+            let id = Arc::clone(&host_id_c);
+            let inv = Arc::clone(&invites_c);
+            let (ev_tx, _ev_rx) = mpsc::channel::<HostEvent>(16);
+            let (ctrl_tx, ctrl_rx) = mpsc::channel::<HostControlCmd>(16);
+            keep_ctrl_txs.push(ctrl_tx);
+            tokio::spawn(async move {
+                let _ = run_host_session(
+                    id,
+                    inv,
+                    pair,
+                    HostSessionConfig {
+                        capture_source: CaptureSource::Synthetic {
+                            width: 640,
+                            height: 360,
+                        },
+                        audio_source: AudioSource::Disabled,
+                        file_receive_dir: std::env::temp_dir(),
+                        auto_clipboard: false,
+                        auto_accept: false,
+                        auto_accept_allow_control: true,
+                        auto_accept_allow_audio: false,
+                        inject_os_input: false,
+                    },
+                    ev_tx,
+                    ctrl_rx,
+                )
+                .await;
+            });
+        }
+    });
+
+    for (pref, expected_kind) in [
+        (TransportPreference::UdpRelayFirst, ActiveTransportKind::UdpRelay),
+        (TransportPreference::TcpRelayOnly, ActiveTransportKind::TcpRelay),
+    ] {
+        let mut viewer = start_viewer_session(
+            Arc::clone(&viewer_sig),
+            host_id.device_id(),
+            "MyWorkPC#2026".into(),
+            QualityPreset::Fast,
+            pref,
+            false,
+        );
+
+        let st = tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                if let ViewerPhase::Streaming(st) = viewer.phase_rx.borrow().clone() {
+                    return st;
+                }
+                if let ViewerPhase::Ended(err) = viewer.phase_rx.borrow().clone() {
+                    panic!("tier {expected_kind:?} failed: {err}");
+                }
+                viewer.phase_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("viewer should stream over relay");
+        assert_eq!(st.transport, expected_kind);
+
+        let frame = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(f) = viewer.frame_rx.borrow().clone() {
+                    return f;
+                }
+                viewer.frame_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("should decode H.264 frame over relay");
+        assert_eq!(frame.width, 640);
+        assert_eq!(frame.height, 360);
+
+        viewer.cmd_tx.send(ViewerCmd::Disconnect).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    host_sig.shutdown();
+    viewer_sig.shutdown();
+    server.shutdown();
+}

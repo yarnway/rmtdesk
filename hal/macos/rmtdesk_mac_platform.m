@@ -1,0 +1,160 @@
+#import <AppKit/AppKit.h>
+#import <Foundation/Foundation.h>
+#import <Security/Security.h>
+#include <sys/file.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <string.h>
+#include "rmtdesk_hal.h"
+
+void rmtdesk_init_dpi_awareness(void) {
+    /* macOS Retina HiDPI is handled natively by Cocoa/Metal */
+}
+
+void* rmtdesk_single_instance_acquire(const char* mutex_name) {
+    if (!mutex_name || !mutex_name[0]) return NULL;
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/rmtdesk_%s.lock", mutex_name);
+    for (char* p = path + 12; *p; p++) {
+        if (*p == '\\' || *p == '/') *p = '_';
+    }
+    int fd = open(path, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) return NULL;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return NULL;
+    }
+    int* box = (int*)malloc(sizeof(int));
+    if (!box) { close(fd); return NULL; }
+    *box = fd;
+    return box;
+}
+
+void rmtdesk_single_instance_release(void* handle) {
+    if (!handle) return;
+    int fd = *(int*)handle;
+    flock(fd, LOCK_UN);
+    close(fd);
+    free(handle);
+}
+
+/* On macOS, protect device identity secret via Keychain-backed wrapping or fallback */
+int32_t rmtdesk_secret_protect(const uint8_t* plain, uint32_t plain_len, uint8_t** out_cipher, uint32_t* out_len) {
+    if (!plain || plain_len == 0 || !out_cipher || !out_len) return RMTDESK_ERR_INVALID_ARG;
+    @autoreleasepool {
+        NSData* data = [NSData dataWithBytes:plain length:plain_len];
+        NSDictionary* query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: @"com.rmtdesk.identity",
+            (__bridge id)kSecAttrAccount: @"device-ed25519"
+        };
+        SecItemDelete((__bridge CFDictionaryRef)query);
+        NSMutableDictionary* item = [query mutableCopy];
+        item[(__bridge id)kSecValueData] = data;
+        OSStatus status = SecItemAdd((__bridge CFDictionaryRef)item, NULL);
+        if (status == errSecSuccess) {
+            static const char marker[] = "KEYCHAIN_V1";
+            uint32_t len = (uint32_t)(sizeof(marker) - 1);
+            uint8_t* copy = (uint8_t*)malloc(len);
+            if (!copy) return RMTDESK_ERR_OOM;
+            memcpy(copy, marker, len);
+            *out_cipher = copy;
+            *out_len = len;
+            return RMTDESK_OK;
+        }
+    }
+    /* Fallback to direct byte copy when running headless without Keychain access */
+    uint8_t* copy = (uint8_t*)malloc(plain_len);
+    if (!copy) return RMTDESK_ERR_OOM;
+    memcpy(copy, plain, plain_len);
+    *out_cipher = copy;
+    *out_len = plain_len;
+    return RMTDESK_OK;
+}
+
+int32_t rmtdesk_secret_unprotect(const uint8_t* cipher, uint32_t cipher_len, uint8_t** out_plain, uint32_t* out_len) {
+    if (!cipher || cipher_len == 0 || !out_plain || !out_len) return RMTDESK_ERR_INVALID_ARG;
+    if (cipher_len == 11 && memcmp(cipher, "KEYCHAIN_V1", 11) == 0) {
+        @autoreleasepool {
+            NSDictionary* query = @{
+                (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                (__bridge id)kSecAttrService: @"com.rmtdesk.identity",
+                (__bridge id)kSecAttrAccount: @"device-ed25519",
+                (__bridge id)kSecReturnData: @YES,
+                (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne
+            };
+            CFTypeRef result = NULL;
+            if (SecItemCopyMatching((__bridge CFDictionaryRef)query, &result) == errSecSuccess && result) {
+                NSData* data = (__bridge_transfer NSData*)result;
+                uint8_t* copy = (uint8_t*)malloc(data.length);
+                if (!copy) return RMTDESK_ERR_OOM;
+                memcpy(copy, data.bytes, data.length);
+                *out_plain = copy;
+                *out_len = (uint32_t)data.length;
+                return RMTDESK_OK;
+            }
+            return RMTDESK_ERR_PLATFORM;
+        }
+    }
+    uint8_t* copy = (uint8_t*)malloc(cipher_len);
+    if (!copy) return RMTDESK_ERR_OOM;
+    memcpy(copy, cipher, cipher_len);
+    *out_plain = copy;
+    *out_len = cipher_len;
+    return RMTDESK_OK;
+}
+
+void rmtdesk_free(void* ptr) {
+    free(ptr);
+}
+
+uint32_t rmtdesk_clipboard_sequence(void) {
+    @autoreleasepool {
+        return (uint32_t)[[NSPasteboard generalPasteboard] changeCount];
+    }
+}
+
+int32_t rmtdesk_clipboard_set_utf8(const char* utf8_text) {
+    if (!utf8_text) return RMTDESK_ERR_INVALID_ARG;
+    @autoreleasepool {
+        NSString* str = [NSString stringWithUTF8String:utf8_text];
+        if (!str) return RMTDESK_ERR_INVALID_ARG;
+        NSPasteboard* pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        return [pb setString:str forType:NSPasteboardTypeString] ? RMTDESK_OK : RMTDESK_ERR_PLATFORM;
+    }
+}
+
+int32_t rmtdesk_clipboard_get_utf8(char** out_utf8) {
+    if (!out_utf8) return RMTDESK_ERR_INVALID_ARG;
+    *out_utf8 = NULL;
+    @autoreleasepool {
+        NSPasteboard* pb = [NSPasteboard generalPasteboard];
+        NSString* str = [pb stringForType:NSPasteboardTypeString];
+        if (!str) return RMTDESK_ERR_NO_FRAME;
+        const char* utf8 = [str UTF8String];
+        if (!utf8) return RMTDESK_ERR_PLATFORM;
+        *out_utf8 = strdup(utf8);
+        return *out_utf8 ? RMTDESK_OK : RMTDESK_ERR_OOM;
+    }
+}
+
+int32_t rmtdesk_get_computer_name_utf8(char* buf, uint32_t cap) {
+    if (!buf || cap == 0) return RMTDESK_ERR_INVALID_ARG;
+    if (gethostname(buf, cap) != 0) return RMTDESK_ERR_PLATFORM;
+    buf[cap - 1] = '\0';
+    return RMTDESK_OK;
+}
+
+int32_t rmtdesk_get_local_appdata_utf8(char* buf, uint32_t cap) {
+    if (!buf || cap == 0) return RMTDESK_ERR_INVALID_ARG;
+    @autoreleasepool {
+        NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
+        if (dirs.count == 0) return RMTDESK_ERR_PLATFORM;
+        const char* p = [dirs[0] UTF8String];
+        if (!p || strlen(p) + 1 > cap) return RMTDESK_ERR_PLATFORM;
+        strcpy(buf, p);
+        return RMTDESK_OK;
+    }
+}

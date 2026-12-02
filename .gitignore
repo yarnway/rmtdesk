@@ -1,0 +1,16 @@
+# Build outputs & release packages
+/target/
+/dist/
+/.build/
+
+# Local debug / multi-instance data directories
+tmp-*/
+*.log
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
