@@ -1,4 +1,4 @@
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect};
+use egui::{Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect};
 use rmtdesk_proto::session::{map_cross_os_vk, InputEvent, MouseMode};
 use rmtdesk_proto::signaling::OsKind;
 
@@ -12,6 +12,7 @@ pub struct ViewerInputTracker {
     last_norm_pos: Option<(f32, f32)>,
     last_pointer_pos: Option<Pos2>,
     prev_modifiers: Modifiers,
+    buttons_down: [bool; 5],
 }
 
 impl Default for ViewerInputTracker {
@@ -24,6 +25,7 @@ impl Default for ViewerInputTracker {
             last_norm_pos: None,
             last_pointer_pos: None,
             prev_modifiers: Modifiers::NONE,
+            buttons_down: [false; 5],
         }
     }
 }
@@ -33,6 +35,8 @@ impl ViewerInputTracker {
         if self.captured_focus {
             self.captured_focus = false;
             self.last_pointer_pos = None;
+            self.last_norm_pos = None;
+            self.buttons_down = [false; 5];
             self.prev_modifiers = Modifiers::NONE;
             Some(InputEvent::ReleaseAll)
         } else {
@@ -40,7 +44,7 @@ impl ViewerInputTracker {
         }
     }
 
-    /// Collects normalized mouse, wheel, and keyboard input events inside `video_rect`.
+    /// Collects input in its original order, coalescing only adjacent pointer moves.
     pub fn collect_events(
         &mut self,
         ctx: &egui::Context,
@@ -48,85 +52,61 @@ impl ViewerInputTracker {
         allow_control: bool,
         remote_os: OsKind,
         is_hovered: bool,
+        local_hotkeys: bool,
     ) -> Vec<InputEvent> {
+        if !allow_control || !ctx.input(|i| i.focused && i.viewport().focused.unwrap_or(true)) {
+            return self.release_focus().into_iter().collect();
+        }
+
         let mut out = Vec::new();
-        if !allow_control {
-            if let Some(rel) = self.release_focus() {
-                out.push(rel);
-            }
-            return out;
-        }
-
-        // Release all remote keys immediately if OS window loses focus!
-        let window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        if !window_focused {
-            if let Some(rel) = self.release_focus() {
-                out.push(rel);
-            }
-            return out;
-        }
-
-        let local_os = OsKind::current();
-        let mut latest_move: Option<InputEvent> = None;
-
         ctx.input(|input| {
-            // Track pointer click inside video rect to acquire focus
-            if let Some(pos) = input.pointer.interact_pos() {
-                if video_rect.contains(pos) && input.pointer.any_pressed() && is_hovered {
-                    self.captured_focus = true;
-                }
-            }
-
-            if !self.captured_focus {
-                return;
-            }
-
-            // Modifier edge detection (Shift, Ctrl, Alt, Command/Win)
-            let mods = input.modifiers;
-            let mod_pairs = [
-                (self.prev_modifiers.shift, mods.shift, 0xA0u16, false),
-                (self.prev_modifiers.ctrl, mods.ctrl, 0xA2u16, false),
-                (self.prev_modifiers.alt, mods.alt, 0xA4u16, false),
-                (self.prev_modifiers.command && !mods.ctrl, mods.command && !mods.ctrl, 0x5Bu16, true),
-            ];
-            for (was, now, raw_vk, ext) in mod_pairs {
-                if was != now {
-                    if !self.pass_system_shortcuts && (raw_vk == 0x5B || raw_vk == 0x5C) {
-                        continue;
+            for event in &input.events {
+                if let Event::PointerButton {
+                    pos, pressed: true, ..
+                } = event
+                {
+                    if video_rect.contains(*pos) && is_hovered {
+                        self.captured_focus = true;
+                    } else if let Some(release) = self.release_focus() {
+                        out.push(release);
                     }
-                    let swap = self.mac_key_mapping == MacKeyMapping::SwapCtrlCmd;
-                    let vk = map_cross_os_vk(raw_vk, local_os, remote_os, swap);
-                    out.push(InputEvent::Key {
-                        vk,
-                        extended: ext || vk == 0x5B || vk == 0x5C,
-                        pressed: now,
-                    });
                 }
-            }
-            self.prev_modifiers = mods;
+                if !self.captured_focus {
+                    continue;
+                }
 
-            for ev in &input.events {
-                match *ev {
+                let event_modifiers = match event {
+                    Event::PointerButton { modifiers, .. }
+                    | Event::MouseWheel { modifiers, .. }
+                    | Event::Key { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                };
+                if let Some(modifiers) = event_modifiers {
+                    self.sync_modifiers(modifiers, remote_os, &mut out);
+                }
+
+                match *event {
                     Event::PointerMoved(pos) => {
+                        let dragging = self.buttons_down.contains(&true);
+                        if !dragging && (!video_rect.contains(pos) || !is_hovered) {
+                            self.last_pointer_pos = None;
+                            continue;
+                        }
                         if self.mouse_mode == MouseMode::Relative {
-                            if let Some(prev) = self.last_pointer_pos {
-                                let dx = (pos.x - prev.x).round() as i32;
-                                let dy = (pos.y - prev.y).round() as i32;
+                            if let Some(previous) = self.last_pointer_pos {
+                                let dx = (pos.x - previous.x).round() as i32;
+                                let dy = (pos.y - previous.y).round() as i32;
                                 if dx != 0 || dy != 0 {
-                                    latest_move = Some(InputEvent::MouseMoveRelative { dx, dy });
+                                    push_input(&mut out, InputEvent::MouseMoveRelative { dx, dy });
                                 }
                             }
-                            self.last_pointer_pos = Some(pos);
                         } else if let Some((nx, ny)) = normalize_pos(pos, video_rect) {
-                            let moved = self
-                                .last_norm_pos
-                                .map(|(lx, ly)| (lx - nx).abs() > 0.0002 || (ly - ny).abs() > 0.0002)
-                                .unwrap_or(true);
-                            if moved {
+                            if self.last_norm_pos != Some((nx, ny)) {
                                 self.last_norm_pos = Some((nx, ny));
-                                latest_move = Some(InputEvent::MouseMove { nx, ny });
+                                push_input(&mut out, InputEvent::MouseMove { nx, ny });
                             }
                         }
+                        self.last_pointer_pos = Some(pos);
                     }
                     Event::PointerButton {
                         pos,
@@ -134,61 +114,72 @@ impl ViewerInputTracker {
                         pressed,
                         ..
                     } => {
-                        if pressed && !video_rect.contains(pos) {
+                        let button = match button {
+                            PointerButton::Primary => 0,
+                            PointerButton::Middle => 1,
+                            PointerButton::Secondary => 2,
+                            PointerButton::Extra1 => 3,
+                            PointerButton::Extra2 => 4,
+                        };
+                        if !pressed && !self.buttons_down[button] {
                             continue;
                         }
-                        if let Some((nx, ny)) = normalize_pos(pos, video_rect).or(self.last_norm_pos) {
+                        if let Some((nx, ny)) = normalize_pos(pos, video_rect) {
                             self.last_norm_pos = Some((nx, ny));
-                            let btn_id = match button {
-                                PointerButton::Primary => 0,
-                                PointerButton::Middle => 1,
-                                PointerButton::Secondary => 2,
-                                PointerButton::Extra1 => 3,
-                                PointerButton::Extra2 => 4,
-                            };
+                            self.last_pointer_pos = Some(pos);
+                            self.buttons_down[button] = pressed;
                             out.push(InputEvent::MouseButton {
-                                button: btn_id,
+                                button: button as u8,
                                 pressed,
                                 nx,
                                 ny,
                             });
                         }
                     }
-                    Event::MouseWheel { delta, .. } => {
-                        if let Some((nx, ny)) = self.last_norm_pos {
-                            let dx = (delta.x * 4.0).round().clamp(-1200.0, 1200.0) as i32;
-                            let dy = (delta.y * 4.0).round().clamp(-1200.0, 1200.0) as i32;
-                            if dx != 0 || dy != 0 {
+                    Event::MouseWheel { unit, delta, .. } if is_hovered => {
+                        if let Some((nx, ny)) = self
+                            .last_pointer_pos
+                            .or(input.pointer.hover_pos())
+                            .and_then(|pos| normalize_pos(pos, video_rect))
+                        {
+                            let (delta_x, delta_y) = wheel_delta(unit, delta);
+                            if delta_x != 0 || delta_y != 0 {
                                 out.push(InputEvent::MouseWheel {
-                                    delta_x: dx,
-                                    delta_y: dy,
+                                    delta_x,
+                                    delta_y,
                                     nx,
                                     ny,
                                 });
                             }
                         }
                     }
-                    Event::Key { key, pressed, .. } => {
+                    Event::Key {
+                        key,
+                        pressed,
+                        modifiers,
+                        ..
+                    } => {
                         if key == Key::Escape && pressed {
-                            // Local Escape releases remote input focus safely!
-                            self.captured_focus = false;
-                            self.last_pointer_pos = None;
-                            self.prev_modifiers = Modifiers::NONE;
-                            out.push(InputEvent::ReleaseAll);
+                            out.extend(self.release_focus());
                             return;
                         }
-                        if !self.pass_system_shortcuts
-                            && mods.alt
-                            && matches!(key, Key::Tab | Key::F4)
+                        if (local_hotkeys
+                            && (key == Key::F11
+                                || (modifiers.ctrl
+                                    && modifiers.alt
+                                    && matches!(key, Key::V | Key::M | Key::D))))
+                            || (!self.pass_system_shortcuts
+                                && modifiers.alt
+                                && matches!(key, Key::Tab | Key::F4))
                         {
                             continue;
                         }
-                        if let Some((raw_vk, ext)) = egui_key_to_vk(key) {
+                        if let Some((raw_vk, extended)) = egui_key_to_vk(key) {
                             let swap = self.mac_key_mapping == MacKeyMapping::SwapCtrlCmd;
-                            let vk = map_cross_os_vk(raw_vk, local_os, remote_os, swap);
+                            let vk = map_cross_os_vk(raw_vk, OsKind::current(), remote_os, swap);
                             out.push(InputEvent::Key {
                                 vk,
-                                extended: ext,
+                                extended,
                                 pressed,
                             });
                         }
@@ -196,14 +187,56 @@ impl ViewerInputTracker {
                     _ => {}
                 }
             }
+            if self.captured_focus {
+                self.sync_modifiers(input.modifiers, remote_os, &mut out);
+            }
         });
-
-        // Coalesce pointer movement so we send at most 1 move per render frame
-        if let Some(mv) = latest_move {
-            out.insert(0, mv);
-        }
-
         out
+    }
+
+    fn sync_modifiers(&mut self, mods: Modifiers, remote_os: OsKind, out: &mut Vec<InputEvent>) {
+        let previous = self.prev_modifiers;
+        self.prev_modifiers = mods;
+        for (was, now, raw_vk) in [
+            (previous.shift, mods.shift, 0xA0),
+            (previous.ctrl, mods.ctrl, 0xA2),
+            (previous.alt, mods.alt, 0xA4),
+            (previous.mac_cmd, mods.mac_cmd, 0x5B),
+        ] {
+            if was != now && (self.pass_system_shortcuts || raw_vk != 0x5B) {
+                let swap = self.mac_key_mapping == MacKeyMapping::SwapCtrlCmd;
+                let vk = map_cross_os_vk(raw_vk, OsKind::current(), remote_os, swap);
+                out.push(InputEvent::Key {
+                    vk,
+                    extended: matches!(vk, 0x5B | 0x5C),
+                    pressed: now,
+                });
+            }
+        }
+    }
+}
+
+fn wheel_delta(unit: MouseWheelUnit, delta: egui::Vec2) -> (i32, i32) {
+    let multiplier = match unit {
+        MouseWheelUnit::Point => 4.0,
+        MouseWheelUnit::Line => 120.0,
+        MouseWheelUnit::Page => 360.0,
+    };
+    let ticks = |points: f32| (points * multiplier).round().clamp(-1200.0, 1200.0) as i32;
+    (-ticks(delta.x), ticks(delta.y))
+}
+
+fn push_input(out: &mut Vec<InputEvent>, event: InputEvent) {
+    match (out.last_mut(), &event) {
+        (Some(last @ InputEvent::MouseMove { .. }), InputEvent::MouseMove { .. }) => *last = event,
+        (
+            Some(InputEvent::MouseMoveRelative { dx, dy }),
+            InputEvent::MouseMoveRelative { dx: x, dy: y },
+        ) => {
+            *dx = dx.saturating_add(*x);
+            *dy = dy.saturating_add(*y);
+        }
+        _ => out.push(event),
     }
 }
 
@@ -294,4 +327,118 @@ fn egui_key_to_vk(key: Key) -> Option<(u16, bool)> {
         Key::F12 => (0x7B, false),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, vec2, RawInput};
+
+    #[test]
+    fn dragging_preserves_button_and_motion_order() {
+        let mut tracker = ViewerInputTracker::default();
+        let context = egui::Context::default();
+        let button = |pressed, x| Event::PointerButton {
+            pos: pos2(x, 20.0),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let input = RawInput {
+            events: vec![
+                button(true, 10.0),
+                Event::PointerMoved(pos2(30.0, 20.0)),
+                Event::PointerMoved(pos2(55.0, 20.0)),
+                button(false, 60.0),
+                Event::PointerMoved(pos2(70.0, 20.0)),
+            ],
+            ..Default::default()
+        };
+        let _ = context.run(input, |ctx| {
+            let events = tracker.collect_events(
+                ctx,
+                Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0)),
+                true,
+                OsKind::Windows,
+                true,
+                false,
+            );
+            assert!(matches!(events.as_slice(), [
+                InputEvent::MouseButton { pressed: true, .. },
+                InputEvent::MouseMove { nx, .. },
+                InputEvent::MouseButton { pressed: false, .. },
+                InputEvent::MouseMove { nx: after, .. }
+            ] if *nx == 0.55 && *after == 0.7));
+        });
+    }
+
+    #[test]
+    fn relative_moves_accumulate_and_line_wheel_uses_full_tick() {
+        let mut events = Vec::new();
+        push_input(&mut events, InputEvent::MouseMoveRelative { dx: 2, dy: 3 });
+        push_input(&mut events, InputEvent::MouseMoveRelative { dx: 4, dy: -1 });
+        assert!(matches!(
+            events.as_slice(),
+            [InputEvent::MouseMoveRelative { dx: 6, dy: 2 }]
+        ));
+        assert_eq!(
+            wheel_delta(MouseWheelUnit::Line, vec2(-1.0, 1.0)),
+            (120, 120)
+        );
+    }
+
+    #[test]
+    fn quick_keyboard_shortcut_keeps_its_per_event_modifier() {
+        let mut tracker = ViewerInputTracker {
+            captured_focus: true,
+            ..Default::default()
+        };
+        let context = egui::Context::default();
+        let key = |pressed| Event::Key {
+            key: Key::C,
+            physical_key: Some(Key::C),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        };
+        let input = RawInput {
+            events: vec![key(true), key(false)],
+            ..Default::default()
+        };
+        let _ = context.run(input, |ctx| {
+            let events = tracker.collect_events(
+                ctx,
+                Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0)),
+                true,
+                OsKind::current(),
+                true,
+                false,
+            );
+            assert!(matches!(
+                events.as_slice(),
+                [
+                    InputEvent::Key {
+                        vk: 0xA2,
+                        pressed: true,
+                        ..
+                    },
+                    InputEvent::Key {
+                        vk: 0x43,
+                        pressed: true,
+                        ..
+                    },
+                    InputEvent::Key {
+                        vk: 0x43,
+                        pressed: false,
+                        ..
+                    },
+                    InputEvent::Key {
+                        vk: 0xA2,
+                        pressed: false,
+                        ..
+                    }
+                ]
+            ));
+        });
+    }
 }

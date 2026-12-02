@@ -56,11 +56,19 @@ static int open_http_request(
         WINHTTP_NO_PROXY_BYPASS,
         0
     );
+    if (!hSession && GetLastError() == ERROR_INVALID_PARAMETER) {
+        hSession = WinHttpOpen(wua, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (hSession) {
+            DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
+        }
+    }
     free(wua);
     if (!hSession) return RMTDESK_ERR_PLATFORM;
 
     WinHttpSetTimeouts(hSession, 10000, 10000, 15000, 30000);
-    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
 
     HINTERNET hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);

@@ -158,6 +158,34 @@ int32_t rmtdesk_pick_file_utf8(char* out_path, uint32_t cap) {
     }
 }
 
+int32_t rmtdesk_pick_folder_utf8(const char* initial_path, char* out_path, uint32_t cap) {
+    if (!out_path || cap == 0) return RMTDESK_ERR_INVALID_ARG;
+    @autoreleasepool {
+        NSOpenPanel* panel = [NSOpenPanel openPanel];
+        panel.title = @"选择文件接收目录";
+        panel.canChooseFiles = NO;
+        panel.canChooseDirectories = YES;
+        panel.allowsMultipleSelection = NO;
+        NSString* initial = initial_path ? [NSString stringWithUTF8String:initial_path] : nil;
+        if (initial.length) panel.directoryURL = [NSURL fileURLWithPath:initial isDirectory:YES];
+        if ([panel runModal] != NSModalResponseOK || !panel.URL) return RMTDESK_ERR_NO_FRAME;
+        const char* path = panel.URL.path.UTF8String;
+        if (!path || strlen(path) >= cap) return RMTDESK_ERR_PLATFORM;
+        strcpy(out_path, path);
+        return RMTDESK_OK;
+    }
+}
+
+int32_t rmtdesk_open_folder(const char* path_utf8) {
+    if (!path_utf8) return RMTDESK_ERR_INVALID_ARG;
+    @autoreleasepool {
+        NSString* path = [NSString stringWithUTF8String:path_utf8];
+        if (!path.length) return RMTDESK_ERR_INVALID_ARG;
+        NSURL* url = [NSURL fileURLWithPath:path isDirectory:YES];
+        return [[NSWorkspace sharedWorkspace] openURL:url] ? RMTDESK_OK : RMTDESK_ERR_PLATFORM;
+    }
+}
+
 /* On macOS, protect device identity secret via Keychain-backed wrapping or fallback */
 int32_t rmtdesk_secret_protect(const uint8_t* plain, uint32_t plain_len, uint8_t** out_cipher, uint32_t* out_len) {
     if (!plain || plain_len == 0 || !out_cipher || !out_len) return RMTDESK_ERR_INVALID_ARG;

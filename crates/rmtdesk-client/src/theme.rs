@@ -1,7 +1,9 @@
 use eframe::egui::{
-    self, Align, Color32, FontData, FontDefinitions, FontFamily, Frame, Layout, Margin, Rect,
+    self, Align, Color32, FontData, FontDefinitions, FontFamily, Frame, Layout, Margin, Pos2, Rect,
     Response, RichText, Rounding, Sense, Shadow, Stroke, TextEdit, TextStyle, Ui, Vec2,
 };
+
+use crate::icons::{paint_brand_mark, paint_icon, Icon};
 
 /// Unified design tokens: Midnight Slate & Cobalt (Dark) / Porcelain Cloud & Sapphire (Light).
 #[derive(Debug, Clone, Copy)]
@@ -27,6 +29,7 @@ pub struct Palette {
     pub success_soft_bg: Color32,
     pub success_text: Color32,
     pub danger: Color32,
+    pub danger_soft_bg: Color32,
     pub warning: Color32,
     pub warning_soft_bg: Color32,
     pub warning_text: Color32,
@@ -45,7 +48,7 @@ impl Palette {
             Self {
                 dark: true,
                 canvas: Color32::from_rgb(11, 14, 20),
-                rail_bg: Color32::from_rgb(16, 20, 29),
+                rail_bg: Color32::from_rgb(15, 19, 28),
                 rail_border: Color32::from_rgb(28, 35, 50),
                 card_bg: Color32::from_rgb(21, 27, 38),
                 card_border: Color32::from_rgb(35, 44, 63),
@@ -64,6 +67,7 @@ impl Palette {
                 success_soft_bg: Color32::from_rgba_unmultiplied(34, 197, 94, 30),
                 success_text: Color32::from_rgb(134, 239, 172),
                 danger: Color32::from_rgb(225, 45, 66),
+                danger_soft_bg: Color32::from_rgba_unmultiplied(225, 45, 66, 30),
                 warning: Color32::from_rgb(245, 158, 11),
                 warning_soft_bg: Color32::from_rgba_unmultiplied(245, 158, 11, 32),
                 warning_text: Color32::from_rgb(252, 211, 77),
@@ -98,6 +102,7 @@ impl Palette {
                 success_soft_bg: Color32::from_rgba_unmultiplied(22, 163, 74, 22),
                 success_text: Color32::from_rgb(21, 128, 61),
                 danger: Color32::from_rgb(220, 38, 38),
+                danger_soft_bg: Color32::from_rgba_unmultiplied(220, 38, 38, 22),
                 warning: Color32::from_rgb(217, 119, 6),
                 warning_soft_bg: Color32::from_rgba_unmultiplied(217, 119, 6, 22),
                 warning_text: Color32::from_rgb(180, 83, 9),
@@ -190,7 +195,7 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
     ctx.set_style(style);
 }
 
-/// Loads crisp system CJK UI fonts paired with geometric monospace digits for Device IDs & telemetry.
+/// Loads crisp system CJK UI fonts paired with geometric monospace digits.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
@@ -244,7 +249,18 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Unified elevated surface card used harmoniously across all tabs.
+/// Renders the bespoke vector RMTDesk brand mark squircle.
+pub fn brand_badge(ui: &mut Ui, p: Palette, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    paint_brand_mark(
+        ui.painter(),
+        rect,
+        p.accent,
+        Color32::from_rgb(134, 239, 172),
+    );
+}
+
+/// Unified elevated surface card.
 pub fn surface_card(p: Palette) -> Frame {
     Frame::none()
         .fill(p.card_bg)
@@ -268,6 +284,102 @@ pub fn inset_plate(p: Palette) -> Frame {
         .inner_margin(Margin::symmetric(16.0, 14.0))
 }
 
+/// Refined section header featuring a rounded tinted vector icon tile + title + optional subtitle.
+pub fn card_header(ui: &mut Ui, p: Palette, icon: Icon, title: &str, subtitle: Option<&str>) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let (tile_rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+        ui.painter()
+            .rect_filled(tile_rect, Rounding::same(9.0), p.accent_soft_bg);
+        ui.painter().rect_stroke(
+            tile_rect,
+            Rounding::same(9.0),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(59, 130, 246, 52)),
+        );
+        paint_icon(ui.painter(), tile_rect.shrink(7.0), icon, p.accent_text);
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(
+                RichText::new(title)
+                    .size(15.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            if let Some(sub) = subtitle {
+                ui.label(RichText::new(sub).size(11.5).color(p.text_muted));
+            }
+        });
+    });
+}
+
+/// Sleek left-rail navigation button with vector icon, 3px left accent bar when active, and optional badge dot.
+pub fn nav_item_button(
+    ui: &mut Ui,
+    p: Palette,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    badge_dot: bool,
+    width: f32,
+) -> Response {
+    let desired = Vec2::new(width, 40.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let hovered = resp.hovered();
+
+    let fill = if selected {
+        p.accent_soft_bg
+    } else if hovered {
+        if p.dark {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+        } else {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 10)
+        }
+    } else {
+        Color32::TRANSPARENT
+    };
+
+    ui.painter().rect_filled(rect, Rounding::same(10.0), fill);
+    if selected {
+        // Crisp 3px vertical left indicator pill
+        let bar = Rect::from_min_size(
+            Pos2::new(rect.left() + 2.0, rect.center().y - 9.0),
+            Vec2::new(3.0, 18.0),
+        );
+        ui.painter().rect_filled(bar, Rounding::same(2.0), p.accent);
+    }
+
+    let fg = if selected {
+        p.accent_text
+    } else if hovered {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+
+    let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 22.0, rect.center().y), Vec2::splat(16.0));
+    paint_icon(ui.painter(), icon_rect, icon, fg);
+
+    let font = egui::FontId::proportional(13.5);
+    ui.painter().text(
+        Pos2::new(rect.left() + 40.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        fg,
+    );
+
+    if badge_dot {
+        ui.painter().circle_filled(
+            Pos2::new(rect.right() - 14.0, rect.center().y),
+            4.0,
+            p.accent,
+        );
+    }
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Subtle 1px horizontal divider.
 pub fn hairline_divider(ui: &mut Ui, color: Color32) {
     let w = ui.available_width().max(1.0);
@@ -278,23 +390,53 @@ pub fn hairline_divider(ui: &mut Ui, color: Color32) {
     );
 }
 
-/// High-craft primary Cobalt / Sapphire CTA button.
-pub fn primary_button(ui: &mut Ui, p: Palette, label: &str, size: Vec2) -> Response {
-    ui.add(
-        egui::Button::new(
-            RichText::new(label)
-                .size(if size.y >= 42.0 { 15.0 } else { 13.0 })
-                .strong()
-                .color(Color32::WHITE),
-        )
-        .fill(p.accent)
-        .stroke(Stroke::new(1.0_f32, p.accent_hover))
-        .rounding(Rounding::same(10.0))
-        .min_size(size),
-    )
+/// High-craft primary Cobalt / Sapphire CTA button with optional leading vector icon.
+pub fn primary_button(
+    ui: &mut Ui,
+    p: Palette,
+    icon: Option<Icon>,
+    label: &str,
+    size: Vec2,
+) -> Response {
+    let font_size = if size.y >= 42.0 { 15.0 } else { 13.0 };
+    let font = egui::FontId::proportional(font_size);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::WHITE);
+    let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
+    let content_w = icon_w + galley.size().x;
+    let final_w = size.x.max(content_w + 26.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(final_w, size.y), Sense::click());
+
+    let fill = if resp.is_pointer_button_down_on() {
+        p.accent
+    } else if resp.hovered() {
+        p.accent_hover
+    } else {
+        p.accent
+    };
+    ui.painter().rect_filled(rect, Rounding::same(10.0), fill);
+    ui.painter().rect_stroke(
+        rect.shrink(0.5),
+        Rounding::same(10.0),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+    );
+
+    let start_x = rect.center().x - content_w * 0.5;
+    if let Some(ic) = icon {
+        let ir = Rect::from_center_size(Pos2::new(start_x + 7.5, rect.center().y), Vec2::splat(15.0));
+        paint_icon(ui.painter(), ir, ic, Color32::WHITE);
+    }
+    ui.painter().galley(
+        Pos2::new(start_x + icon_w, rect.center().y - galley.size().y * 0.5),
+        galley,
+        Color32::WHITE,
+    );
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Clean secondary outlined button.
+/// Clean secondary outlined button with optional leading vector icon.
 pub fn secondary_button(ui: &mut Ui, p: Palette, label: &str, min_height: f32) -> Response {
     ui.add(
         egui::Button::new(RichText::new(label).size(12.5).color(p.text_primary))
@@ -305,15 +447,66 @@ pub fn secondary_button(ui: &mut Ui, p: Palette, label: &str, min_height: f32) -
     )
 }
 
-/// Subtle soft-tinted pill button for inline actions (Copy / Refresh / View / Edit).
-pub fn soft_action_button(ui: &mut Ui, p: Palette, label: &str) -> Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).size(12.0).color(p.accent_text))
-            .fill(p.accent_soft_bg)
-            .stroke(Stroke::NONE)
-            .rounding(Rounding::same(8.0))
-            .min_size(Vec2::new(0.0, 28.0)),
-    )
+/// Compact inline action pill with crisp vector icon + text (accent tinted or neutral secondary).
+pub fn icon_pill_button(
+    ui: &mut Ui,
+    p: Palette,
+    icon: Icon,
+    label: &str,
+    accent_tinted: bool,
+) -> Response {
+    let font = egui::FontId::proportional(12.0);
+    let fg = if accent_tinted {
+        p.accent_text
+    } else {
+        p.text_secondary
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let text_gap = if label.is_empty() { 0.0 } else { 5.0 };
+    let w = 13.0 + text_gap + galley.size().x + 18.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    let hovered = resp.hovered();
+
+    let (fill, stroke) = if accent_tinted {
+        (
+            if hovered {
+                Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 54)
+            } else {
+                p.accent_soft_bg
+            },
+            Stroke::NONE,
+        )
+    } else {
+        (
+            if hovered {
+                if p.dark {
+                    Color32::from_rgb(38, 48, 68)
+                } else {
+                    Color32::from_rgb(232, 239, 249)
+                }
+            } else {
+                p.btn_secondary_bg
+            },
+            Stroke::new(1.0_f32, p.btn_secondary_border),
+        )
+    };
+
+    ui.painter().rect_filled(rect, Rounding::same(8.0), fill);
+    if stroke != Stroke::NONE {
+        ui.painter().rect_stroke(rect, Rounding::same(8.0), stroke);
+    }
+
+    let ir = Rect::from_center_size(Pos2::new(rect.left() + 15.5, rect.center().y), Vec2::splat(13.0));
+    paint_icon(ui.painter(), ir, icon, if hovered && !accent_tinted { p.text_primary } else { fg });
+    if !label.is_empty() {
+        ui.painter().galley(
+            Pos2::new(rect.left() + 22.0 + text_gap, rect.center().y - galley.size().y * 0.5),
+            galley,
+            if hovered && !accent_tinted { p.text_primary } else { fg },
+        );
+    }
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Refined crimson danger button.
@@ -342,6 +535,22 @@ pub fn status_pill(ui: &mut Ui, dot: Color32, text: &str, bg: Color32, fg: Color
         });
 }
 
+/// Subtle informational capability chip with vector icon (e.g. E2EE encrypted badge).
+pub fn icon_badge(ui: &mut Ui, icon: Icon, text: &str, bg: Color32, fg: Color32) {
+    Frame::none()
+        .fill(bg)
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::symmetric(8.0, 3.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(11.5), Sense::hover());
+                paint_icon(ui.painter(), ir, icon, fg);
+                ui.label(RichText::new(text).color(fg).size(11.0));
+            });
+        });
+}
+
 /// Smooth animated capsule toggle switch.
 pub fn toggle_switch(ui: &mut Ui, p: Palette, on: &mut bool) -> Response {
     let desired = Vec2::new(38.0, 21.0);
@@ -361,11 +570,11 @@ pub fn toggle_switch(ui: &mut Ui, p: Palette, on: &mut bool) -> Response {
         let fill = lerp_color(off_fill, p.accent, how_on);
         ui.painter().rect_filled(rect, Rounding::same(radius), fill);
         let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
-        let center = egui::pos2(knob_x, rect.center().y);
+        let center = Pos2::new(knob_x, rect.center().y);
         ui.painter()
             .circle_filled(center, radius - 2.5, Color32::WHITE);
     }
-    response
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Settings row pairing a crisp title/subtitle with a right-aligned capsule toggle switch.
@@ -394,7 +603,7 @@ pub fn toggle_row(
     changed
 }
 
-/// Tactile rounded input well with generous internal padding, focus highlight ring, and optional inline action.
+/// Tactile rounded input well with generous internal padding, focus ring, and optional trailing icon action.
 pub struct StyledInput<'a> {
     pub id: &'static str,
     pub value: &'a mut String,
@@ -405,12 +614,11 @@ pub struct StyledInput<'a> {
     pub height: f32,
 }
 
-/// Renders a polished rounded input field with optional trailing inline button (returns `(edit_resp, action_clicked)`).
 pub fn styled_input_with_action(
     ui: &mut Ui,
     p: Palette,
     spec: StyledInput<'_>,
-    trailing_label: Option<&str>,
+    trailing: Option<(Icon, &str)>,
 ) -> (Response, bool) {
     let edit_id = ui.make_persistent_id(spec.id);
     let is_focused = ui.memory(|m| m.has_focus(edit_id));
@@ -432,24 +640,41 @@ pub fn styled_input_with_action(
             ui.set_height(spec.height);
             ui.set_width((ui.available_width()).max(80.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(btn_txt) = trailing_label {
+                if let Some((btn_icon, btn_txt)) = trailing {
                     let btn_bg = if p.dark {
                         Color32::from_rgb(30, 39, 56)
                     } else {
                         Color32::from_rgb(233, 240, 250)
                     };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(btn_txt).size(11.5).color(p.text_secondary),
-                            )
-                            .fill(btn_bg)
-                            .stroke(Stroke::NONE)
-                            .rounding(Rounding::same(7.0))
-                            .min_size(Vec2::new(42.0, (spec.height - 12.0).max(22.0))),
-                        )
-                        .clicked()
-                    {
+                    let font = egui::FontId::proportional(11.5);
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(btn_txt.to_string(), font, p.text_secondary);
+                    let bw = 12.0 + 5.0 + galley.size().x + 14.0;
+                    let bh = (spec.height - 12.0).max(24.0);
+                    let (brect, bresp) = ui.allocate_exact_size(Vec2::new(bw, bh), Sense::click());
+                    let bfill = if bresp.hovered() {
+                        p.accent_soft_bg
+                    } else {
+                        btn_bg
+                    };
+                    let bfg = if bresp.hovered() {
+                        p.accent_text
+                    } else {
+                        p.text_secondary
+                    };
+                    ui.painter().rect_filled(brect, Rounding::same(7.0), bfill);
+                    let ir = Rect::from_center_size(
+                        Pos2::new(brect.left() + 13.0, brect.center().y),
+                        Vec2::splat(12.0),
+                    );
+                    paint_icon(ui.painter(), ir, btn_icon, bfg);
+                    ui.painter().galley(
+                        Pos2::new(brect.left() + 23.0, brect.center().y - galley.size().y * 0.5),
+                        galley,
+                        bfg,
+                    );
+                    if bresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         action_clicked = true;
                     }
                     ui.add_space(4.0);
@@ -521,7 +746,70 @@ pub fn compact_input(
     out.unwrap_or_else(|| ui.allocate_rect(Rect::NOTHING, Sense::hover()))
 }
 
-/// Pill-style segmented selector track.
+/// Pill-style segmented selector track with crisp vector icons and optional notification dot.
+pub fn icon_segmented_tabs<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    p: Palette,
+    current: &mut T,
+    items: &[(T, Icon, &str, bool)],
+) -> bool {
+    let mut changed = false;
+    Frame::none()
+        .fill(p.track_bg)
+        .stroke(Stroke::new(1.0_f32, p.card_border))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::same(3.0))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+                for &(val, icon, label, dot) in items {
+                    let sel = *current == val;
+                    let fg = if sel { Color32::WHITE } else { p.text_secondary };
+                    let font = egui::FontId::proportional(12.0);
+                    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+                    let dot_w = if dot { 10.0 } else { 0.0 };
+                    let bw = 13.0 + 5.0 + galley.size().x + dot_w + 18.0;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(bw, 27.0), Sense::click());
+                    let fill = if sel {
+                        p.accent
+                    } else if resp.hovered() {
+                        if p.dark {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                        } else {
+                            Color32::from_rgba_unmultiplied(15, 23, 42, 10)
+                        }
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter().rect_filled(rect, Rounding::same(7.0), fill);
+                    let ir = Rect::from_center_size(
+                        Pos2::new(rect.left() + 15.0, rect.center().y),
+                        Vec2::splat(13.0),
+                    );
+                    paint_icon(ui.painter(), ir, icon, fg);
+                    ui.painter().galley(
+                        Pos2::new(rect.left() + 26.0, rect.center().y - galley.size().y * 0.5),
+                        galley,
+                        fg,
+                    );
+                    if dot {
+                        ui.painter().circle_filled(
+                            Pos2::new(rect.right() - 8.0, rect.center().y),
+                            3.2,
+                            if sel { Color32::WHITE } else { p.accent },
+                        );
+                    }
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !sel {
+                        *current = val;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
+}
+
+/// Simple text-only segmented track (e.g., Dark / Light theme switch).
 pub fn segmented_tabs<T: Copy + PartialEq>(
     ui: &mut Ui,
     p: Palette,

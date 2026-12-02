@@ -4,7 +4,7 @@
   <Product Id="$(var.ProductCode)" Name="RMTDesk 远程桌面" Manufacturer="RMTDesk" Language="2052" Codepage="936"
            Version="$(var.Version)" UpgradeCode="C4E19A72-5D3B-4A8E-B612-8F03D4C97E21">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" Platform="x64" SummaryCodepage="936"/>
-    <MajorUpgrade Schedule="afterInstallInitialize"
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="已安装更高版本的 RMTDesk 远程桌面。请使用相同或更新版本的安装程序。"/>
     <util:CloseApplication Id="CloseRmtDeskClient" Target="rmtdesk-client.exe"
                            CloseMessage="no" TerminateProcess="1" RebootPrompt="no" Sequence="1"/>
@@ -19,7 +19,11 @@
     <Property Id="OSBUILD">
       <RegistrySearch Id="ReleaseBuild" Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentBuildNumber" Type="raw" Win64="yes"/>
     </Property>
-    <Condition Message="需要 Windows 10 或更高版本的 64 位 Windows。">Installed OR (VersionNT64 AND OSBUILD &gt;= 10240)</Condition>
+    <?if $(var.Windows7) = yes ?>
+    <Condition Message="需要 Windows 7 SP1、Windows 10 或 Windows 11 的 64 位版本。">Installed OR (VersionNT64 AND (OSBUILD &gt;= 10240 OR (VersionNT = 601 AND ServicePackLevel &gt;= 1)))</Condition>
+    <?else?>
+    <Condition Message="需要 Windows 10 或 Windows 11 的 64 位版本。Windows 7 SP1 请使用兼容包。">Installed OR (VersionNT64 AND OSBUILD &gt;= 10240)</Condition>
+    <?endif?>
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder">
         <Directory Id="INSTALLFOLDER" Name="RMTDesk"/>

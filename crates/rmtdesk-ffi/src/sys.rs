@@ -177,6 +177,12 @@ extern "C" {
     pub fn rmtdesk_window_post_close(title_substring: *const c_char) -> i32;
     pub fn rmtdesk_show_error_dialog(title_utf8: *const c_char, message_utf8: *const c_char);
     pub fn rmtdesk_pick_file_utf8(out_path: *mut c_char, cap: u32) -> i32;
+    pub fn rmtdesk_pick_folder_utf8(
+        initial_path: *const c_char,
+        out_path: *mut c_char,
+        cap: u32,
+    ) -> i32;
+    pub fn rmtdesk_open_folder(path_utf8: *const c_char) -> i32;
     pub fn rmtdesk_open_url(url_utf8: *const c_char) -> i32;
     pub fn rmtdesk_launch_msi_installer(msi_path_utf8: *const c_char) -> i32;
     pub fn rmtdesk_autostart_get() -> i32;

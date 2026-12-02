@@ -29,14 +29,10 @@ pub struct FileTransferProgress {
 }
 
 pub fn default_receive_dir() -> PathBuf {
-    if let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        let dir = PathBuf::from(profile).join("Downloads").join("RMTDesk");
-        let _ = fs::create_dir_all(&dir);
-        return dir;
+    if let Some(profile) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        return PathBuf::from(profile).join("Downloads").join("RMTDesk");
     }
-    let dir = std::env::temp_dir().join("RMTDesk-Files");
-    let _ = fs::create_dir_all(&dir);
-    dir
+    std::env::temp_dir().join("RMTDesk-Files")
 }
 
 /// Sanitizes remote file name to prevent any path traversal attacks.
@@ -111,9 +107,8 @@ pub struct ChunkApplyOutcome {
 
 struct IncomingFile {
     file_name: String,
-    part_path: PathBuf,
-    final_path: PathBuf,
-    writer: BufWriter<File>,
+    receive_dir: PathBuf,
+    writer: BufWriter<tempfile::NamedTempFile>,
     total_size: u64,
     received: u64,
     expected_sha256: [u8; 32],
@@ -121,22 +116,15 @@ struct IncomingFile {
     started_at: Instant,
 }
 
+#[derive(Default)]
 pub struct IncomingTransferManager {
-    receive_dir: PathBuf,
     active: HashMap<u64, IncomingFile>,
 }
 
 impl IncomingTransferManager {
-    pub fn new(receive_dir: PathBuf) -> Self {
-        let _ = fs::create_dir_all(&receive_dir);
-        Self {
-            receive_dir,
-            active: HashMap::new(),
-        }
-    }
-
     pub fn on_offer(
         &mut self,
+        receive_dir: PathBuf,
         transfer_id: u64,
         raw_name: &str,
         total_size: u64,
@@ -145,20 +133,22 @@ impl IncomingTransferManager {
         if total_size > MAX_TRANSFER_FILE_SIZE {
             return Err("文件超过单文件 2 GiB 传输上限".into());
         }
-        let _ = fs::create_dir_all(&self.receive_dir);
+        if self.active.contains_key(&transfer_id) {
+            return Err("传输已存在".into());
+        }
+        fs::create_dir_all(&receive_dir).map_err(|e| format!("无法访问接收目录: {e}"))?;
         let safe_name = sanitize_file_name(raw_name);
-        let final_path = unique_dest_path(&self.receive_dir, &safe_name);
-        let part_path = self
-            .receive_dir
-            .join(format!(".rmtdesk_{transfer_id}_{safe_name}.part"));
-        let file = File::create(&part_path).map_err(|e| format!("无法创建目标文件: {e}"))?;
+        let file = tempfile::Builder::new()
+            .prefix(".rmtdesk-")
+            .suffix(".part")
+            .tempfile_in(&receive_dir)
+            .map_err(|e| format!("无法在接收目录创建文件: {e}"))?;
 
         self.active.insert(
             transfer_id,
             IncomingFile {
                 file_name: safe_name,
-                part_path,
-                final_path,
+                receive_dir,
                 writer: BufWriter::with_capacity(256 * 1024, file),
                 total_size,
                 received: 0,
@@ -207,22 +197,23 @@ impl IncomingTransferManager {
                 .writer
                 .into_inner()
                 .map_err(|e| format!("完成文件写入失败: {e}"))?;
-            let _ = file.sync_all();
-            drop(file);
+            file.as_file()
+                .sync_all()
+                .map_err(|e| format!("保存文件失败: {e}"))?;
             let actual: [u8; 32] = done.hasher.finalize().into();
             if actual == done.expected_sha256 {
-                if let Err(e) = fs::rename(&done.part_path, &done.final_path) {
-                    let _ = fs::remove_file(&done.part_path);
+                let final_path = unique_dest_path(&done.receive_dir, &done.file_name);
+                if let Err(e) = file.persist_noclobber(&final_path) {
                     return Ok(ChunkApplyOutcome {
                         received_bytes: received,
                         completion: Some(TransferCompletion {
                             ok: false,
                             saved_path: String::new(),
-                            message: format!("重命名文件失败: {e}"),
+                            message: format!("保存接收文件失败: {e}"),
                         }),
                     });
                 }
-                let saved = done.final_path.to_string_lossy().into_owned();
+                let saved = final_path.to_string_lossy().into_owned();
                 let secs = done.started_at.elapsed().as_secs_f64().max(0.001);
                 let mbps = (done.total_size as f64 / (1024.0 * 1024.0)) / secs;
                 return Ok(ChunkApplyOutcome {
@@ -237,7 +228,6 @@ impl IncomingTransferManager {
                     }),
                 });
             } else {
-                let _ = fs::remove_file(&done.part_path);
                 return Ok(ChunkApplyOutcome {
                     received_bytes: received,
                     completion: Some(TransferCompletion {
@@ -256,19 +246,7 @@ impl IncomingTransferManager {
     }
 
     pub fn on_cancel(&mut self, transfer_id: u64) {
-        if let Some(inc) = self.active.remove(&transfer_id) {
-            drop(inc.writer);
-            let _ = fs::remove_file(&inc.part_path);
-        }
-    }
-}
-
-impl Drop for IncomingTransferManager {
-    fn drop(&mut self) {
-        for (_, inc) in self.active.drain() {
-            drop(inc.writer);
-            let _ = fs::remove_file(&inc.part_path);
-        }
+        self.active.remove(&transfer_id);
     }
 }
 
@@ -278,7 +256,38 @@ mod tests {
 
     #[test]
     fn sanitize_blocks_path_traversal() {
-        assert_eq!(sanitize_file_name("../../Windows/System32/cmd.exe"), "cmd.exe");
-        assert_eq!(sanitize_file_name(r"C:\evil\..\report:2026?.pdf"), "report_2026_.pdf");
+        assert_eq!(
+            sanitize_file_name("../../Windows/System32/cmd.exe"),
+            "cmd.exe"
+        );
+        assert_eq!(
+            sanitize_file_name(r"C:\evil\..\report:2026?.pdf"),
+            "report_2026_.pdf"
+        );
+    }
+
+    #[test]
+    fn concurrent_transfers_keep_distinct_files_and_their_original_folder() {
+        let directory = tempfile::tempdir().unwrap();
+        let other = directory.path().join("接收 文件");
+        let mut transfers = IncomingTransferManager::default();
+        let digest = Sha256::digest(b"test").into();
+
+        for (id, folder) in [(1, directory.path()), (2, directory.path()), (3, &other)] {
+            transfers
+                .on_offer(folder.to_owned(), id, "report.txt", 4, digest)
+                .unwrap();
+        }
+        for id in [3, 1, 2] {
+            let result = transfers.on_chunk(id, 0, b"test").unwrap();
+            assert!(result.completion.unwrap().ok);
+        }
+        for path in [
+            directory.path().join("report.txt"),
+            directory.path().join("report (1).txt"),
+            other.join("report.txt"),
+        ] {
+            assert_eq!(fs::read(path).unwrap(), b"test");
+        }
     }
 }

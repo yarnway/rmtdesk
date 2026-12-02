@@ -9,12 +9,12 @@ use eframe::egui::{
     Shadow, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use tokio::runtime::Handle as TokioHandle;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
 use rmtdesk_ffi::platform::{
     autostart_is_enabled, clipboard_get_text, clipboard_sequence, clipboard_set_text,
-    enum_monitors, launch_msi_installer, open_url, pick_file_to_send, set_autostart,
-    set_prevent_sleep, window_post_close, window_set_visible,
+    enum_monitors, launch_msi_installer, open_folder, open_url, pick_file_to_send,
+    pick_receive_folder, set_autostart, set_prevent_sleep, window_post_close, window_set_visible,
 };
 use rmtdesk_ffi::tray::{SystemTray, TrayEvent};
 use rmtdesk_net::file_transfer::{default_receive_dir, FileTransferProgress, TransferStatus};
@@ -37,10 +37,12 @@ use rmtdesk_server::{start_server, RunningServer, ServerConfig};
 
 use crate::config::{AppConfig, MacKeyMapping, SavedDevice};
 use crate::icon::build_app_icon;
+use crate::icons::{draw_icon, paint_icon, Icon};
 use crate::theme::{
-    apply_theme, compact_input, danger_button, hairline_divider, inset_plate, install_fonts,
-    primary_button, secondary_button, segmented_tabs, soft_action_button, status_pill,
-    styled_input_with_action, surface_card, toggle_row, Palette, StyledInput,
+    apply_theme, brand_badge, card_header, compact_input, danger_button, hairline_divider,
+    icon_badge, icon_pill_button, icon_segmented_tabs, inset_plate, install_fonts, nav_item_button,
+    primary_button, secondary_button, segmented_tabs, status_pill, styled_input_with_action,
+    surface_card, toggle_row, Palette, StyledInput,
 };
 use crate::updater::{
     spawn_check_update, spawn_download_update, UpdateState, GITHUB_RELEASES_PAGE, GITHUB_REPO_URL,
@@ -54,7 +56,6 @@ enum NavTab {
     Remote,
     Devices,
     Settings,
-    About,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +64,7 @@ enum SettingsTab {
     Security,
     Keyboard,
     Network,
+    About,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -101,7 +103,7 @@ pub struct RmtDeskApp {
     pending_win_size: Option<(f32, f32, Instant)>,
     pending_minimized_frames: u8,
 
-    // Passive clipboard invite recognition (zero-overhead sequence check)
+    // Passive clipboard invite recognition
     last_clip_seq: u32,
     detected_clip_invite: Option<(DeviceId, String)>,
 
@@ -113,16 +115,17 @@ pub struct RmtDeskApp {
     close_confirm_open: bool,
     allow_close_now: bool,
 
-    // Networking & embedded server (runs silently in background by default)
+    // Networking & embedded server
     signaling: Arc<SignalingClient>,
     embedded_server: Option<RunningServer>,
     lan_ip_hint: String,
 
-    // Active Host state (runs in background Tokio dispatcher even while hidden in tray)
+    // Active Host state
     host_ui_ev_rx: std::sync::mpsc::Receiver<HostEvent>,
     host_ctrl_slot: Arc<StdMutex<Option<mpsc::Sender<HostControlCmd>>>>,
     viewer_active_flag: Arc<AtomicBool>,
     host_prefs: Arc<StdMutex<HostRuntimePrefs>>,
+    file_receive_dir_tx: watch::Sender<PathBuf>,
     host_dispatch_task: Option<tokio::task::JoinHandle<()>>,
     pending_consent: Option<PendingConsentUi>,
     active_host_stats: Option<HostSessionStats>,
@@ -152,7 +155,11 @@ pub struct RmtDeskApp {
     nav_tab: NavTab,
     settings_tab: SettingsTab,
     target_id_input: String,
+    last_target_id_compact: Option<String>,
     code_input: String,
+    focus_code_input: bool,
+    connect_error: Option<String>,
+    device_search: String,
     show_connect_code: bool,
     permanent_code_input: String,
     editing_custom_code: bool,
@@ -202,7 +209,6 @@ impl RmtDeskApp {
             }
         }
 
-        // Default auto-start embedded signaling + UDP/TCP relay server silently in background
         let mut embedded_server = None;
         if config.embedded_server_enabled {
             match start_embedded_server_blocking(
@@ -232,6 +238,11 @@ impl RmtDeskApp {
             share_audio_default: config.share_audio_default,
             allow_file_transfer: config.allow_file_transfer,
         }));
+        let initial_receive_dir = config
+            .file_receive_dir
+            .clone()
+            .unwrap_or_else(default_receive_dir);
+        let (file_receive_dir_tx, file_receive_dir_rx) = watch::channel(initial_receive_dir);
         let (host_ui_ev_rx, host_dispatch_task) = spawn_host_background_dispatcher(
             &rt,
             pair_rx_async,
@@ -242,6 +253,7 @@ impl RmtDeskApp {
                 host_ctrl_slot: Arc::clone(&host_ctrl_slot),
                 viewer_active_flag: Arc::clone(&viewer_active_flag),
                 host_prefs: Arc::clone(&host_prefs),
+                file_receive_dir_rx,
                 ctx: cc.egui_ctx.clone(),
             },
         );
@@ -309,6 +321,7 @@ impl RmtDeskApp {
             host_ctrl_slot,
             viewer_active_flag,
             host_prefs,
+            file_receive_dir_tx,
             host_dispatch_task: Some(host_dispatch_task),
             pending_consent: None,
             active_host_stats: None,
@@ -332,7 +345,11 @@ impl RmtDeskApp {
             nav_tab: NavTab::Remote,
             settings_tab: SettingsTab::General,
             target_id_input: String::new(),
+            last_target_id_compact: None,
             code_input: String::new(),
+            focus_code_input: false,
+            connect_error: None,
+            device_search: String::new(),
             show_connect_code: false,
             permanent_code_input: initial_perm_input,
             editing_custom_code: false,
@@ -551,6 +568,7 @@ impl RmtDeskApp {
                 host_ctrl_slot: Arc::clone(&self.host_ctrl_slot),
                 viewer_active_flag: Arc::clone(&self.viewer_active_flag),
                 host_prefs: Arc::clone(&self.host_prefs),
+                file_receive_dir_rx: self.file_receive_dir_tx.subscribe(),
                 ctx: ctx.clone(),
             },
         );
@@ -688,7 +706,7 @@ impl RmtDeskApp {
                     self.active_host_stats = Some(st);
                 }
                 HostEvent::FileReceived { message, .. } => {
-                    self.show_toast(format!("📁 {message}"), false);
+                    self.show_toast(message, false);
                 }
                 HostEvent::InputReceived(_) => {}
                 HostEvent::Ended(reason) => {
@@ -747,38 +765,53 @@ impl RmtDeskApp {
         }
 
         if let Some((tid, host_name, host_os)) = new_recent {
+            self.connect_error = None;
             self.config.record_recent_device(tid, &host_name, host_os);
             self.config.save(&self.data_dir);
         }
 
         if let Some(msg) = viewer_ended_msg {
+            let was_streaming = matches!(self.viewer_phase, Some(ViewerPhase::Streaming(_)));
+            if !was_streaming && !msg.trim().is_empty() {
+                self.connect_error = Some(msg.clone());
+            }
             self.disconnect_viewer_now(ctx, Some(msg));
         }
     }
 
     fn initiate_connection(&mut self, ctx: &egui::Context) {
+        self.connect_error = None;
         if let Some((parsed_id, parsed_code)) = parse_invite_text(&self.target_id_input) {
             self.target_id_input = parsed_id.to_grouped();
+            self.last_target_id_compact = Some(parsed_id.to_compact());
             self.code_input = parsed_code;
         }
         let target_id = match DeviceId::parse_flexible(&self.target_id_input) {
             Ok(id) => id,
             Err(_) => {
-                self.show_toast("请输入完整的 9 位设备 ID", true);
+                let err = "请输入完整的 9 位设备 ID".to_string();
+                self.connect_error = Some(err.clone());
+                self.show_toast(err, true);
                 return;
             }
         };
         if target_id == self.identity.device_id() {
-            self.show_toast("不能连接本机自身的设备 ID", true);
+            let err = "不能连接本机自身的设备 ID".to_string();
+            self.connect_error = Some(err.clone());
+            self.show_toast(err, true);
             return;
         }
         let code = self.code_input.trim().to_string();
         if !code.is_empty() && (code.len() < 6 || code.len() > 32) {
-            self.show_toast("验证码长度需为 6~32 位（仅手动确认模式可留空）", true);
+            let err = "验证码长度需为 6~32 位（对方仅手动确认模式可留空）".to_string();
+            self.connect_error = Some(err.clone());
+            self.show_toast(err, true);
             return;
         }
         if !matches!(self.signaling.status(), SignalingStatus::Online { .. }) {
-            self.show_toast("信令尚未在线，请在「设置 → 网络」检查服务配置", true);
+            let err = "信令尚未在线，请在「设置 → 网络」检查服务配置".to_string();
+            self.connect_error = Some(err.clone());
+            self.show_toast(err, true);
             return;
         }
 
@@ -820,7 +853,10 @@ impl RmtDeskApp {
             self.show_toast("自定义验证码长度需为 6~32 位", true);
             return;
         }
-        self.config.set_permanent_code(Some(&trimmed));
+        if self.config.set_permanent_code(Some(&trimmed)).is_err() {
+            self.show_toast("自定义验证码加密保存失败", true);
+            return;
+        }
         self.config.save(&self.data_dir);
         self.cached_perm_code = Some(trimmed.clone());
         self.invites.blocking_lock().set_permanent_code(Some(trimmed));
@@ -830,7 +866,7 @@ impl RmtDeskApp {
     }
 
     fn clear_custom_code_action(&mut self) {
-        self.config.set_permanent_code(None);
+        let _ = self.config.set_permanent_code(None);
         self.config.save(&self.data_dir);
         self.cached_perm_code = None;
         self.invites.blocking_lock().set_permanent_code(None);
@@ -840,7 +876,7 @@ impl RmtDeskApp {
         self.show_toast("已清除自定义验证码", false);
     }
 
-    /// Reusable custom verification code block (view / set / modify / clear) shared by Home & Security settings.
+    /// Reusable custom verification code block (view / set / modify / clear) with crisp vector icons.
     fn render_custom_code_block(
         &mut self,
         ui: &mut egui::Ui,
@@ -865,9 +901,9 @@ impl RmtDeskApp {
                     height: 38.0,
                 },
                 Some(if self.show_custom_code_editor {
-                    "隐藏"
+                    (Icon::EyeOff, "隐藏")
                 } else {
-                    "查看"
+                    (Icon::Eye, "查看")
                 }),
             );
             if toggle_vis {
@@ -877,7 +913,9 @@ impl RmtDeskApp {
 
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                if primary_button(ui, p, "保存", Vec2::new(72.0, 30.0)).clicked() || enter {
+                if primary_button(ui, p, Some(Icon::Check), "保存", Vec2::new(78.0, 30.0)).clicked()
+                    || enter
+                {
                     self.save_custom_code_action();
                 }
                 if secondary_button(ui, p, "取消", 30.0).clicked() {
@@ -909,25 +947,22 @@ impl RmtDeskApp {
                         .color(p.text_primary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if secondary_button(ui, p, "修改", 28.0).clicked() {
+                    if icon_pill_button(ui, p, Icon::Edit, "修改", false).clicked() {
                         self.permanent_code_input = code.clone();
                         self.editing_custom_code = true;
                         self.show_custom_code_editor = false;
                     }
-                    if soft_action_button(
-                        ui,
-                        p,
-                        if self.reveal_custom_code {
-                            "隐藏"
-                        } else {
-                            "查看"
-                        },
-                    )
-                    .clicked()
-                    {
+                    let (eye_ic, eye_lbl) = if self.reveal_custom_code {
+                        (Icon::EyeOff, "隐藏")
+                    } else {
+                        (Icon::Eye, "查看")
+                    };
+                    if icon_pill_button(ui, p, eye_ic, eye_lbl, true).clicked() {
                         self.reveal_custom_code = !self.reveal_custom_code;
                     }
-                    if show_copy_invite && secondary_button(ui, p, "复制邀请", 28.0).clicked() {
+                    if show_copy_invite
+                        && icon_pill_button(ui, p, Icon::Copy, "邀请", false).clicked()
+                    {
                         let _ = clipboard_set_text(&format_invite_text(&my_id, code));
                         self.show_toast("已复制设备 ID 与自定义验证码", false);
                     }
@@ -939,7 +974,7 @@ impl RmtDeskApp {
                         .color(p.text_muted),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if soft_action_button(ui, p, "设置验证码").clicked() {
+                    if icon_pill_button(ui, p, Icon::Key, "设置验证码", true).clicked() {
                         self.permanent_code_input.clear();
                         self.editing_custom_code = true;
                         self.show_custom_code_editor = false;
@@ -1058,6 +1093,7 @@ impl RmtDeskApp {
                                 effective_control,
                                 stats.host_os,
                                 resp.hovered(),
+                                self.config.enable_remote_hotkeys,
                             );
                             for ev in events {
                                 cmd_queue.push(ViewerCmd::SendInput(ev));
@@ -1081,12 +1117,20 @@ impl RmtDeskApp {
                                         .rounding(Rounding::same(16.0))
                                         .inner_margin(Margin::symmetric(34.0, 22.0))
                                         .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new("松开鼠标即可加密发送文件至远端")
-                                                    .size(16.0)
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            );
+                                            ui.horizontal(|ui| {
+                                                draw_icon(
+                                                    ui,
+                                                    Icon::Download,
+                                                    20.0,
+                                                    Color32::from_rgb(147, 197, 253),
+                                                );
+                                                ui.label(
+                                                    RichText::new("松开鼠标即可加密发送文件至远端")
+                                                        .size(16.0)
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                );
+                                            });
                                         });
                                 });
                         }
@@ -1287,10 +1331,11 @@ impl RmtDeskApp {
         cmd_queue: &mut Vec<ViewerCmd>,
         disconnect_clicked: &mut bool,
     ) {
+        let dp = Palette::for_mode(true);
         let mon_count = stats.monitors.len();
         let active_mon_label = format_monitor_short_label(stats.active_monitor, &stats.monitors);
         let screen_w = ctx.screen_rect().width();
-        let compact = screen_w < 680.0;
+        let compact = screen_w < 700.0;
         let is_watch_only = self.view_only_mode || !stats.allow_control;
 
         egui::Area::new(egui::Id::new("uu_floating_pill"))
@@ -1311,9 +1356,9 @@ impl RmtDeskApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = if compact { 5.0 } else { 7.0 };
                             let badge_color = match stats.transport {
-                                ActiveTransportKind::DirectUdpP2p => Color32::from_rgb(34, 197, 94),
-                                ActiveTransportKind::UdpRelay => Color32::from_rgb(59, 130, 246),
-                                ActiveTransportKind::TcpRelay => Color32::from_rgb(245, 158, 11),
+                                ActiveTransportKind::DirectUdpP2p => dp.success,
+                                ActiveTransportKind::UdpRelay => dp.accent,
+                                ActiveTransportKind::TcpRelay => dp.warning,
                             };
                             ui.label(RichText::new("●").color(badge_color).size(10.0));
                             let telemetry = if compact {
@@ -1331,46 +1376,32 @@ impl RmtDeskApp {
                                     .size(12.0),
                             );
 
-                            let (mode_lbl, mode_bg, mode_fg, mode_tip) = if is_watch_only {
-                                (
-                                    "观看模式",
-                                    Color32::from_rgb(78, 52, 18),
-                                    Color32::from_rgb(253, 230, 138),
-                                    if stats.allow_control {
-                                        "当前仅观看（不操作鼠标键盘）· 点击或按 Ctrl+Alt+V 切换回控制模式"
-                                    } else {
-                                        "被控端当前仅授予观看权限"
-                                    },
-                                )
-                            } else {
-                                (
-                                    "控制中",
-                                    Color32::from_rgb(28, 52, 92),
-                                    Color32::from_rgb(147, 197, 253),
-                                    "当前可操作键鼠 · 点击或按 Ctrl+Alt+V 切换至观看模式",
-                                )
-                            };
-                            let mode_btn = egui::Button::new(
-                                RichText::new(mode_lbl).size(11.5).color(mode_fg),
-                            )
-                            .fill(mode_bg)
-                            .stroke(Stroke::NONE)
-                            .rounding(Rounding::same(8.0));
-                            if ui
-                                .add_enabled(stats.allow_control, mode_btn)
-                                .on_hover_text(mode_tip)
-                                .clicked()
-                            {
-                                self.view_only_mode = !self.view_only_mode;
-                                if self.view_only_mode {
-                                    if let Some(rel) = self.input_tracker.release_focus() {
-                                        cmd_queue.push(ViewerCmd::SendInput(rel));
+                            ui.add_enabled_ui(stats.allow_control, |ui| {
+                                let (ic, lbl) = if is_watch_only {
+                                    (Icon::Eye, "观看模式")
+                                } else {
+                                    (Icon::Mouse, "控制中")
+                                };
+                                let tip = if is_watch_only {
+                                    "当前仅观看 · 点击或按 Ctrl+Alt+V 切回控制"
+                                } else {
+                                    "当前可操控 · 点击或按 Ctrl+Alt+V 切换为观看模式"
+                                };
+                                if icon_pill_button(ui, dp, ic, lbl, !is_watch_only)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    self.view_only_mode = !self.view_only_mode;
+                                    if self.view_only_mode {
+                                        if let Some(rel) = self.input_tracker.release_focus() {
+                                            cmd_queue.push(ViewerCmd::SendInput(rel));
+                                        }
                                     }
+                                    cmd_queue.push(ViewerCmd::SetAutoClipboard(
+                                        self.config.auto_clipboard && !self.view_only_mode,
+                                    ));
                                 }
-                                cmd_queue.push(ViewerCmd::SetAutoClipboard(
-                                    self.config.auto_clipboard && !self.view_only_mode,
-                                ));
-                            }
+                            });
 
                             if !compact
                                 && mon_count > 1
@@ -1385,23 +1416,15 @@ impl RmtDeskApp {
                                     false,
                                 )));
                             }
-                            let mon_btn = egui::Button::new(
-                                RichText::new(format!("{active_mon_label} ▾"))
-                                    .size(11.5)
-                                    .color(if self.monitor_popover_open {
-                                        Color32::from_rgb(147, 197, 253)
-                                    } else {
-                                        Color32::from_rgb(226, 232, 240)
-                                    }),
+                            if icon_pill_button(
+                                ui,
+                                dp,
+                                Icon::Monitor,
+                                &active_mon_label,
+                                self.monitor_popover_open,
                             )
-                            .fill(if self.monitor_popover_open {
-                                Color32::from_rgb(28, 52, 92)
-                            } else {
-                                Color32::from_rgb(28, 36, 52)
-                            })
-                            .stroke(Stroke::NONE)
-                            .rounding(Rounding::same(8.0));
-                            if ui.add(mon_btn).clicked() {
+                            .clicked()
+                            {
                                 self.monitor_popover_open = !self.monitor_popover_open;
                             }
                             if !compact
@@ -1418,15 +1441,26 @@ impl RmtDeskApp {
                                 )));
                             }
 
-                            if stats.allow_audio {
-                                let snd_lbl = if self.audio_muted { "静音" } else { "声音" };
-                                if ui.small_button(snd_lbl).clicked() {
-                                    self.audio_muted = !self.audio_muted;
-                                    cmd_queue.push(ViewerCmd::SetAudio {
-                                        muted: self.audio_muted,
-                                        volume: self.audio_volume,
-                                    });
-                                }
+                            if stats.allow_audio
+                                && icon_pill_button(
+                                    ui,
+                                    dp,
+                                    if self.audio_muted {
+                                        Icon::VolumeOff
+                                    } else {
+                                        Icon::VolumeOn
+                                    },
+                                    "",
+                                    !self.audio_muted,
+                                )
+                                .on_hover_text(if self.audio_muted { "取消静音" } else { "静音" })
+                                .clicked()
+                            {
+                                self.audio_muted = !self.audio_muted;
+                                cmd_queue.push(ViewerCmd::SetAudio {
+                                    muted: self.audio_muted,
+                                    volume: self.audio_volume,
+                                });
                             }
                             if ui
                                 .small_button(if self.pill_expanded { "收起" } else { "更多" })
@@ -1434,8 +1468,12 @@ impl RmtDeskApp {
                             {
                                 self.pill_expanded = !self.pill_expanded;
                             }
-                            if ui
-                                .small_button(if self.is_fullscreen { "退出全屏" } else { "全屏" })
+                            if icon_pill_button(ui, dp, Icon::Fullscreen, "", self.is_fullscreen)
+                                .on_hover_text(if self.is_fullscreen {
+                                    "退出全屏 (F11)"
+                                } else {
+                                    "全屏 (F11)"
+                                })
                                 .clicked()
                             {
                                 self.is_fullscreen = !self.is_fullscreen;
@@ -1443,23 +1481,39 @@ impl RmtDeskApp {
                                     self.is_fullscreen,
                                 ));
                             }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("断开")
-                                            .color(Color32::WHITE)
-                                            .strong()
-                                            .size(11.5),
-                                    )
-                                    .fill(Color32::from_rgb(225, 45, 66))
-                                    .stroke(Stroke::NONE)
-                                    .rounding(Rounding::same(8.0)),
-                                )
-                                .clicked()
-                            {
+                            if danger_button(ui, dp, "断开", 28.0).clicked() {
                                 *disconnect_clicked = true;
                             }
                         });
+
+                        if mon_count > 1 {
+                            ui.add_space(5.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                                for m in &stats.monitors {
+                                    let active = stats.active_monitor == m.index;
+                                    let lbl = if m.is_primary {
+                                        format!("屏 {} (主)", m.index + 1)
+                                    } else {
+                                        format!("屏 {}", m.index + 1)
+                                    };
+                                    if icon_pill_button(ui, dp, Icon::Monitor, &lbl, active)
+                                        .on_hover_text(format!("{}×{}", m.width, m.height))
+                                        .clicked()
+                                        && !active
+                                    {
+                                        cmd_queue.push(ViewerCmd::SwitchMonitor(m.index));
+                                    }
+                                }
+                                let all_active = stats.active_monitor == ALL_MONITORS_INDEX;
+                                if icon_pill_button(ui, dp, Icon::Devices, "全部屏幕", all_active)
+                                    .clicked()
+                                    && !all_active
+                                {
+                                    cmd_queue.push(ViewerCmd::SwitchMonitor(ALL_MONITORS_INDEX));
+                                }
+                            });
+                        }
 
                         if self.pill_expanded {
                             ui.add_space(6.0);
@@ -1622,6 +1676,7 @@ impl RmtDeskApp {
                     .show(ui, |ui| {
                         ui.set_width(pop_w);
                         ui.horizontal(|ui| {
+                            draw_icon(ui, Icon::Monitor, 15.0, Color32::from_rgb(147, 197, 253));
                             ui.label(
                                 RichText::new(format!("远端显示器（{} 块）", stats.monitors.len()))
                                     .size(13.5)
@@ -1810,58 +1865,49 @@ impl RmtDeskApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    Frame::none()
-                        .fill(p.accent)
-                        .rounding(Rounding::same(7.0))
-                        .inner_margin(Margin::symmetric(7.0, 3.0))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("R")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
-                        });
+                    brand_badge(ui, p, 24.0);
                     ui.label(RichText::new("RMTDesk").size(15.0).strong());
                     status_pill(ui, dot, st_txt, pill_bg, pill_fg);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                .monospace()
-                                .size(11.0)
-                                .color(p.text_muted),
-                        );
+                        let set_label = if has_update { "设置 · 新版" } else { "设置" };
+                        if icon_pill_button(
+                            ui,
+                            p,
+                            Icon::Settings,
+                            set_label,
+                            self.nav_tab == NavTab::Settings,
+                        )
+                        .clicked()
+                        {
+                            self.nav_tab = NavTab::Settings;
+                        }
                     });
                 });
 
                 ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for (tab, label) in [
-                        (NavTab::Remote, "远程控制"),
-                        (NavTab::Devices, "我的设备"),
-                        (NavTab::Settings, "设置"),
-                        (
-                            NavTab::About,
-                            if has_update { "关于 · 新版" } else { "关于" },
-                        ),
-                    ] {
-                        let sel = self.nav_tab == tab;
-                        let btn = egui::Button::new(RichText::new(label).size(12.5).color(
-                            if sel {
-                                Color32::WHITE
-                            } else {
-                                p.text_secondary
-                            },
-                        ))
-                        .fill(if sel { p.accent } else { p.btn_secondary_bg })
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(8.0))
-                        .min_size(Vec2::new(0.0, 28.0));
-                        if ui.add(btn).clicked() {
-                            self.nav_tab = tab;
-                        }
+                ui.horizontal(|ui| {
+                    if icon_pill_button(
+                        ui,
+                        p,
+                        Icon::Remote,
+                        "远程控制",
+                        self.nav_tab == NavTab::Remote,
+                    )
+                    .clicked()
+                    {
+                        self.nav_tab = NavTab::Remote;
+                    }
+                    if icon_pill_button(
+                        ui,
+                        p,
+                        Icon::Devices,
+                        "我的设备",
+                        self.nav_tab == NavTab::Devices,
+                    )
+                    .clicked()
+                    {
+                        self.nav_tab = NavTab::Devices;
                     }
                 });
             });
@@ -1873,7 +1919,7 @@ impl RmtDeskApp {
 
         egui::SidePanel::left("nav_rail")
             .resizable(false)
-            .exact_width(188.0)
+            .exact_width(196.0)
             .frame(
                 Frame::none()
                     .fill(p.rail_bg)
@@ -1881,21 +1927,10 @@ impl RmtDeskApp {
                     .inner_margin(Margin::symmetric(14.0, 20.0)),
             )
             .show(ctx, |ui| {
-                // Brand Identity Header
+                // Brand Identity Header with custom vector emblem
                 ui.horizontal(|ui| {
-                    Frame::none()
-                        .fill(p.accent)
-                        .rounding(Rounding::same(9.0))
-                        .inner_margin(Margin::symmetric(9.0, 5.0))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("R")
-                                    .size(16.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
-                        });
-                    ui.add_space(4.0);
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    brand_badge(ui, p, 36.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.label(
@@ -1908,57 +1943,58 @@ impl RmtDeskApp {
                     });
                 });
 
-                ui.add_space(24.0);
-                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.add_space(26.0);
+                ui.spacing_mut().item_spacing.y = 5.0;
 
-                for (tab, label) in [
-                    (NavTab::Remote, "远程控制"),
-                    (NavTab::Devices, "我的设备"),
-                    (NavTab::Settings, "设置"),
-                    (
-                        NavTab::About,
-                        if has_update { "关于 · 新版" } else { "关于" },
-                    ),
-                ] {
-                    let selected = self.nav_tab == tab;
-                    let fill = if selected {
-                        p.accent_soft_bg
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let txt_color = if selected {
-                        p.accent_text
-                    } else {
-                        p.text_secondary
-                    };
-                    let btn = egui::Button::new(
-                        RichText::new(format!("   {label}"))
-                            .size(13.5)
-                            .strong()
-                            .color(txt_color),
-                    )
-                    .fill(fill)
-                    .stroke(if selected {
-                        Stroke::new(1.0_f32, p.accent)
-                    } else {
-                        Stroke::NONE
-                    })
-                    .min_size(Vec2::new(160.0, 38.0))
-                    .rounding(Rounding::same(10.0));
-                    if ui.add(btn).clicked() {
-                        self.nav_tab = tab;
-                    }
+                if nav_item_button(
+                    ui,
+                    p,
+                    Icon::Remote,
+                    "远程控制",
+                    self.nav_tab == NavTab::Remote,
+                    false,
+                    168.0,
+                )
+                .clicked()
+                {
+                    self.nav_tab = NavTab::Remote;
+                }
+                if nav_item_button(
+                    ui,
+                    p,
+                    Icon::Devices,
+                    "我的设备",
+                    self.nav_tab == NavTab::Devices,
+                    false,
+                    168.0,
+                )
+                .clicked()
+                {
+                    self.nav_tab = NavTab::Devices;
                 }
 
-                // Minimalist bottom footer (NO IP:port, NO Exit button; exit via System Tray right-click)
+                // Bottom-left pinned Settings entry (includes About & Online Updater inside Settings!)
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    ui.label(
-                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                            .monospace()
-                            .size(11.0)
-                            .color(p.text_muted),
+                    if nav_item_button(
+                        ui,
+                        p,
+                        Icon::Settings,
+                        "设置",
+                        self.nav_tab == NavTab::Settings,
+                        has_update,
+                        168.0,
                     )
-                    .on_hover_text("右键系统托盘图标可退出 RMTDesk");
+                    .on_hover_text(if has_update {
+                        "设置与关于 · 发现新版本可更新"
+                    } else {
+                        "常规、安全、键盘、网络与关于"
+                    })
+                    .clicked()
+                    {
+                        self.nav_tab = NavTab::Settings;
+                    }
+                    ui.add_space(10.0);
+                    hairline_divider(ui, p.hairline);
                 });
             });
     }
@@ -1975,6 +2011,7 @@ impl RmtDeskApp {
                 .inner_margin(Margin::symmetric(16.0, 10.0))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
+                        draw_icon(ui, Icon::Paste, 15.0, p.accent_text);
                         ui.label(
                             RichText::new(format!(
                                 "识别到剪贴板远控邀请：{}",
@@ -1993,7 +2030,14 @@ impl RmtDeskApp {
                                 self.code_input = clip_code.clone();
                                 dismiss_clip = true;
                             }
-                            if primary_button(ui, p, "填入并连接", Vec2::new(88.0, 26.0)).clicked()
+                            if primary_button(
+                                ui,
+                                p,
+                                Some(Icon::ArrowRight),
+                                "填入并连接",
+                                Vec2::new(104.0, 26.0),
+                            )
+                            .clicked()
                             {
                                 self.target_id_input = clip_id.to_grouped();
                                 self.code_input = clip_code.clone();
@@ -2020,14 +2064,12 @@ impl RmtDeskApp {
                 .stroke(Stroke::new(1.4_f32, p.accent))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "设备 {} 请求远程协助",
-                                pending.req.from_device_id.to_grouped()
-                            ))
-                            .size(15.5)
-                            .strong()
-                            .color(p.text_primary),
+                        card_header(
+                            ui,
+                            p,
+                            Icon::Shield,
+                            &format!("设备 {} 请求远程协助", pending.req.from_device_id.to_grouped()),
+                            None,
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             status_pill(
@@ -2070,7 +2112,9 @@ impl RmtDeskApp {
                     });
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if primary_button(ui, p, "接受连接", Vec2::new(112.0, 34.0)).clicked() {
+                        if primary_button(ui, p, Some(Icon::Check), "接受连接", Vec2::new(112.0, 34.0))
+                            .clicked()
+                        {
                             decision_out = Some(HostConsentDecision {
                                 approved: true,
                                 allow_control: pending.allow_control,
@@ -2201,7 +2245,7 @@ impl RmtDeskApp {
             ui.add_space(14.0);
         }
 
-        // 3. Unified Responsive 2-Column (wide) / Stacked 1-Column (narrow) Workspace
+        // 3. Responsive 2-Column (wide) / Stacked 1-Column (narrow) Workspace
         let avail_w = ui.available_width();
         if avail_w >= 680.0 {
             ui.columns(2, |cols| {
@@ -2224,12 +2268,7 @@ impl RmtDeskApp {
 
         surface_card(p).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("本机设备")
-                        .size(16.5)
-                        .strong()
-                        .color(p.text_primary),
-                );
+                card_header(ui, p, Icon::Monitor, "本机设备", Some("允许他人远程连接此设备"));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.config.allow_remote_assist {
                         status_pill(
@@ -2262,7 +2301,7 @@ impl RmtDeskApp {
                             .color(p.text_muted),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if soft_action_button(ui, p, "复制 ID").clicked() {
+                        if icon_pill_button(ui, p, Icon::Copy, "复制 ID", true).clicked() {
                             let _ = clipboard_set_text(&compact_id);
                             self.show_toast("已复制本机设备 ID", false);
                         }
@@ -2281,6 +2320,10 @@ impl RmtDeskApp {
                         .strong()
                         .color(p.text_primary),
                 );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    icon_badge(ui, Icon::Lock, "端到端加密", p.track_bg, p.text_muted);
+                });
             });
             if id_plate
                 .response
@@ -2298,13 +2341,14 @@ impl RmtDeskApp {
                 inset_plate(p).show(ui, |ui| {
                     ui.set_width((ui.available_width()).max(120.0));
                     ui.horizontal(|ui| {
+                        draw_icon(ui, Icon::Shield, 15.0, p.warning_text);
                         ui.label(
                             RichText::new("当前已关闭「允许他人远程协助」")
                                 .size(12.5)
                                 .color(p.warning_text),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if soft_action_button(ui, p, "安全设置").clicked() {
+                            if icon_pill_button(ui, p, Icon::Settings, "安全设置", true).clicked() {
                                 self.nav_tab = NavTab::Settings;
                                 self.settings_tab = SettingsTab::Security;
                             }
@@ -2315,13 +2359,14 @@ impl RmtDeskApp {
                 inset_plate(p).show(ui, |ui| {
                     ui.set_width((ui.available_width()).max(120.0));
                     ui.horizontal(|ui| {
+                        draw_icon(ui, Icon::Shield, 15.0, p.accent_text);
                         ui.label(
-                            RichText::new("本机手动确认模式：对方输入设备 ID 发起请求后弹窗同意")
+                            RichText::new("本机手动确认：对方发起请求后弹窗同意")
                                 .size(12.5)
                                 .color(p.text_secondary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if soft_action_button(ui, p, "调整").clicked() {
+                            if icon_pill_button(ui, p, Icon::Sliders, "调整", true).clicked() {
                                 self.nav_tab = NavTab::Settings;
                                 self.settings_tab = SettingsTab::Security;
                             }
@@ -2329,12 +2374,12 @@ impl RmtDeskApp {
                     });
                 });
             } else {
-                // Temporary Verification Code Block (when enabled by policy)
                 if self.config.code_verification_kind.allows_temporary() {
                     if let Some((code, rem)) = self.cached_temp_code.clone() {
                         inset_plate(p).show(ui, |ui| {
                             ui.set_width((ui.available_width()).max(120.0));
                             ui.horizontal(|ui| {
+                                draw_icon(ui, Icon::Key, 13.0, p.text_muted);
                                 ui.label(
                                     RichText::new("临时验证码")
                                         .size(12.0)
@@ -2359,14 +2404,19 @@ impl RmtDeskApp {
                                         .color(p.accent),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if secondary_button(ui, p, "刷新", 28.0).clicked() {
+                                    if icon_pill_button(ui, p, Icon::Refresh, "", false)
+                                        .on_hover_text("换一组临时验证码")
+                                        .clicked()
+                                    {
                                         if let Ok(mut mgr) = self.invites.try_lock() {
                                             let inv = mgr.generate().clone();
                                             let rem_new = inv.remaining_secs();
                                             self.cached_temp_code = Some((inv.code, rem_new));
                                         }
                                     }
-                                    if soft_action_button(ui, p, "复制邀请").clicked() {
+                                    if icon_pill_button(ui, p, Icon::Copy, "复制邀请", true)
+                                        .clicked()
+                                    {
                                         let _ = clipboard_set_text(&format_invite_text(
                                             &my_id, &code,
                                         ));
@@ -2385,14 +2435,16 @@ impl RmtDeskApp {
                     }
                 }
 
-                // Custom Verification Code Block (when enabled by policy)
                 if self.config.code_verification_kind.allows_custom() {
                     if self.config.code_verification_kind.allows_temporary() {
                         ui.add_space(10.0);
                     }
                     inset_plate(p).show(ui, |ui| {
                         ui.set_width((ui.available_width()).max(120.0));
-                        ui.label(RichText::new("自定义验证码").size(12.0).color(p.text_muted));
+                        ui.horizontal(|ui| {
+                            draw_icon(ui, Icon::Lock, 13.0, p.text_muted);
+                            ui.label(RichText::new("自定义验证码").size(12.0).color(p.text_muted));
+                        });
                         ui.add_space(6.0);
                         self.render_custom_code_block(ui, p, "home_custom_code_input", true);
                     });
@@ -2403,15 +2455,18 @@ impl RmtDeskApp {
             hairline_divider(ui, p.hairline);
             ui.add_space(12.0);
 
-            // Clean Local Display Selector
             ui.horizontal(|ui| {
+                draw_icon(ui, Icon::Monitor, 14.0, p.text_muted);
                 ui.label(
                     RichText::new(format!("共享屏幕 ({})", self.local_monitors.len()))
                         .size(12.5)
                         .color(p.text_muted),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if secondary_button(ui, p, "刷新", 26.0).clicked() {
+                    if icon_pill_button(ui, p, Icon::Refresh, "", false)
+                        .on_hover_text("刷新显示器列表")
+                        .clicked()
+                    {
                         self.refresh_local_monitors();
                     }
                     let combo_w = (ui.available_width() - 8.0).clamp(110.0, 210.0);
@@ -2457,19 +2512,17 @@ impl RmtDeskApp {
 
     fn render_connect_remote_card(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: Palette) {
         surface_card(p).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("远程连接")
-                        .size(16.5)
-                        .strong()
-                        .color(p.text_primary),
-                );
+            ui.horizontal_wrapped(|ui| {
+                card_header(ui, p, Icon::Remote, "远程连接", Some("输入伙伴设备 ID 发起会话"));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    segmented_tabs(
+                    icon_segmented_tabs(
                         ui,
                         p,
                         &mut self.view_only_mode,
-                        &[(false, "控制模式"), (true, "观看模式")],
+                        &[
+                            (false, Icon::Mouse, "控制", false),
+                            (true, Icon::Eye, "观看", false),
+                        ],
                     );
                 });
             });
@@ -2487,7 +2540,7 @@ impl RmtDeskApp {
                         } else {
                             truncate_str(&dev.alias, 12)
                         };
-                        if secondary_button(ui, p, &chip_txt, 26.0).clicked() {
+                        if icon_pill_button(ui, p, Icon::Monitor, &chip_txt, false).clicked() {
                             picked_id = Some(
                                 DeviceId::parse_flexible(&dev.device_id)
                                     .map(DeviceId::to_grouped)
@@ -2502,7 +2555,10 @@ impl RmtDeskApp {
                 ui.add_space(12.0);
             }
 
-            ui.label(RichText::new("对方设备 ID").size(12.5).color(p.text_muted));
+            ui.horizontal(|ui| {
+                draw_icon(ui, Icon::Devices, 13.0, p.text_muted);
+                ui.label(RichText::new("对方设备 ID").size(12.5).color(p.text_muted));
+            });
             ui.add_space(5.0);
             let (id_resp, paste_clicked) = styled_input_with_action(
                 ui,
@@ -2516,14 +2572,21 @@ impl RmtDeskApp {
                     font_size: 16.0,
                     height: 44.0,
                 },
-                Some("粘贴"),
+                Some((Icon::Paste, "粘贴")),
             );
             if paste_clicked {
+                self.connect_error = None;
                 if let Ok(clip) = clipboard_get_text() {
                     if let Some((pid, pcode)) = parse_invite_text(&clip) {
                         self.target_id_input = pid.to_grouped();
+                        self.last_target_id_compact = Some(pid.to_compact());
                         self.code_input = pcode;
                     } else if let Ok(pid) = DeviceId::parse_flexible(&clip) {
+                        let compact = pid.to_compact();
+                        if self.last_target_id_compact.as_deref() != Some(compact.as_str()) {
+                            self.code_input.clear();
+                            self.last_target_id_compact = Some(compact);
+                        }
                         self.target_id_input = pid.to_grouped();
                     } else {
                         self.target_id_input = clip.trim().to_string();
@@ -2531,10 +2594,17 @@ impl RmtDeskApp {
                 }
             }
             if id_resp.changed() {
+                self.connect_error = None;
                 if let Some((pid, pcode)) = parse_invite_text(&self.target_id_input) {
                     self.target_id_input = pid.to_grouped();
+                    self.last_target_id_compact = Some(pid.to_compact());
                     self.code_input = pcode;
                 } else if let Ok(pid) = DeviceId::parse_flexible(&self.target_id_input) {
+                    let compact = pid.to_compact();
+                    if self.last_target_id_compact.as_deref() != Some(compact.as_str()) {
+                        self.code_input.clear();
+                        self.last_target_id_compact = Some(compact);
+                    }
                     let grouped = pid.to_grouped();
                     if self
                         .target_id_input
@@ -2551,7 +2621,10 @@ impl RmtDeskApp {
 
             ui.add_space(14.0);
 
-            ui.label(RichText::new("连接验证码").size(12.5).color(p.text_muted));
+            ui.horizontal(|ui| {
+                draw_icon(ui, Icon::Key, 13.0, p.text_muted);
+                ui.label(RichText::new("连接验证码").size(12.5).color(p.text_muted));
+            });
             ui.add_space(5.0);
             let (code_resp, toggle_vis) = styled_input_with_action(
                 ui,
@@ -2559,22 +2632,51 @@ impl RmtDeskApp {
                 StyledInput {
                     id: "connect_code_input",
                     value: &mut self.code_input,
-                    hint: "输入临时验证码或自定义验证码",
+                    hint: "输入验证码（对方仅手动确认可留空）",
                     password: !self.show_connect_code,
                     monospace: true,
                     font_size: 15.0,
                     height: 44.0,
                 },
-                Some(if self.show_connect_code { "隐藏" } else { "查看" }),
+                Some(if self.show_connect_code {
+                    (Icon::EyeOff, "隐藏")
+                } else {
+                    (Icon::Eye, "查看")
+                }),
             );
+            if self.focus_code_input {
+                code_resp.request_focus();
+                self.focus_code_input = false;
+            }
+            if code_resp.changed() {
+                self.connect_error = None;
+            }
             if toggle_vis {
                 self.show_connect_code = !self.show_connect_code;
             }
             let enter_pressed =
                 code_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
+            if let Some(ref err_msg) = self.connect_error {
+                ui.add_space(10.0);
+                Frame::none()
+                    .fill(p.danger_soft_bg)
+                    .stroke(Stroke::new(1.0_f32, p.danger))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::symmetric(10.0, 7.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            draw_icon(ui, Icon::Info, 14.0, p.danger);
+                            ui.label(RichText::new(err_msg).size(12.0).color(p.danger));
+                        });
+                    });
+            }
+
             ui.add_space(16.0);
-            ui.label(RichText::new("画质档位").size(12.5).color(p.text_muted));
+            ui.horizontal(|ui| {
+                draw_icon(ui, Icon::Gauge, 13.0, p.text_muted);
+                ui.label(RichText::new("画质档位").size(12.5).color(p.text_muted));
+            });
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
@@ -2612,37 +2714,57 @@ impl RmtDeskApp {
 
             ui.add_space(22.0);
             let btn_w = ui.available_width().max(120.0);
-            let cta_label = if self.view_only_mode {
-                "发起远程观看（只看不控）"
+            let (cta_icon, cta_label) = if self.view_only_mode {
+                (Icon::Eye, "发起远程观看（只看不控）")
             } else {
-                "发起远程控制"
+                (Icon::ArrowRight, "发起远程控制")
             };
-            if primary_button(ui, p, cta_label, Vec2::new(btn_w, 46.0)).clicked() || enter_pressed {
+            if primary_button(ui, p, Some(cta_icon), cta_label, Vec2::new(btn_w, 46.0)).clicked()
+                || enter_pressed
+            {
                 self.initiate_connection(ctx);
             }
         });
     }
 
     fn render_devices_tab(&mut self, ui: &mut egui::Ui, p: Palette) {
-        ui.label(
-            RichText::new("我的设备")
-                .size(20.0)
-                .strong()
-                .color(p.text_primary),
+        card_header(
+            ui,
+            p,
+            Icon::Devices,
+            "我的设备",
+            Some("最近连接过的远程设备列表，支持置顶与备注管理"),
         );
-        ui.add_space(14.0);
+        ui.add_space(16.0);
 
         if self.config.recent_devices.is_empty() {
             surface_card(p).show(ui, |ui| {
                 ui.set_width((ui.available_width()).max(120.0));
                 ui.vertical_centered(|ui| {
-                    ui.add_space(18.0);
+                    ui.add_space(24.0);
+                    let (emblem, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
+                    ui.painter()
+                        .circle_filled(emblem.center(), 30.0, p.accent_soft_bg);
+                    ui.painter().circle_stroke(
+                        emblem.center(),
+                        30.0,
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(59, 130, 246, 54)),
+                    );
+                    paint_icon(ui.painter(), emblem.shrink(18.0), Icon::Devices, p.accent_text);
+                    ui.add_space(12.0);
                     ui.label(
                         RichText::new("暂无已连接过的设备")
-                            .size(14.0)
+                            .size(14.5)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("成功连接过任意远程设备后，将自动记录于此方便下次一键重连")
+                            .size(12.0)
                             .color(p.text_muted),
                     );
-                    ui.add_space(18.0);
+                    ui.add_space(22.0);
                 });
             });
             return;
@@ -2651,8 +2773,47 @@ impl RmtDeskApp {
         let mut remove_idx: Option<usize> = None;
         let mut fill_device: Option<SavedDevice> = None;
         let mut changed = false;
+        let mut pin_toggled = false;
+
+        ui.horizontal(|ui| {
+            draw_icon(ui, Icon::Search, 15.0, p.text_muted);
+            let search_w = (ui.available_width() - 78.0).clamp(160.0, 320.0);
+            compact_input(
+                ui,
+                p,
+                "devices_search_input",
+                &mut self.device_search,
+                "按备注、设备 ID 或系统搜索…",
+                search_w,
+                false,
+            );
+            if !self.device_search.trim().is_empty() && secondary_button(ui, p, "清空", 30.0).clicked()
+            {
+                self.device_search.clear();
+            }
+        });
+        ui.add_space(12.0);
+
+        let query = self.device_search.trim().to_ascii_lowercase();
+        let query_digits: String = query.chars().filter(|c| c.is_ascii_digit()).collect();
+        let mut shown_count = 0usize;
 
         for (idx, dev) in self.config.recent_devices.iter_mut().enumerate() {
+            if !query.is_empty() {
+                let alias_match = dev.alias.to_lowercase().contains(&query);
+                let os_match = dev.os.label().to_ascii_lowercase().contains(&query);
+                let id_digits: String = dev
+                    .device_id
+                    .chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .collect();
+                let id_match = (!query_digits.is_empty() && id_digits.contains(&query_digits))
+                    || dev.device_id.to_ascii_lowercase().contains(&query);
+                if !(alias_match || os_match || id_match) {
+                    continue;
+                }
+            }
+            shown_count += 1;
             surface_card(p)
                 .inner_margin(Margin::symmetric(16.0, 12.0))
                 .show(ui, |ui| {
@@ -2660,6 +2821,7 @@ impl RmtDeskApp {
                         let pin_txt = if dev.pinned { "★" } else { "☆" };
                         if secondary_button(ui, p, pin_txt, 30.0).clicked() {
                             dev.pinned = !dev.pinned;
+                            pin_toggled = true;
                             changed = true;
                         }
                         if compact_input(
@@ -2691,7 +2853,15 @@ impl RmtDeskApp {
                             if secondary_button(ui, p, "删除", 30.0).clicked() {
                                 remove_idx = Some(idx);
                             }
-                            if primary_button(ui, p, "连接", Vec2::new(68.0, 30.0)).clicked() {
+                            if primary_button(
+                                ui,
+                                p,
+                                Some(Icon::ArrowRight),
+                                "连接",
+                                Vec2::new(78.0, 30.0),
+                            )
+                            .clicked()
+                            {
                                 fill_device = Some(dev.clone());
                             }
                         });
@@ -2700,39 +2870,60 @@ impl RmtDeskApp {
             ui.add_space(8.0);
         }
 
+        if shown_count == 0 {
+            surface_card(p).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    draw_icon(ui, Icon::Search, 16.0, p.text_muted);
+                    ui.label(
+                        RichText::new("未找到匹配的设备记录")
+                            .size(13.0)
+                            .color(p.text_muted),
+                    );
+                });
+            });
+        }
+
         if let Some(i) = remove_idx {
             self.config.recent_devices.remove(i);
             changed = true;
+        }
+        if pin_toggled {
+            self.config.sort_recent_devices();
         }
         if changed {
             self.config.save(&self.data_dir);
         }
         if let Some(dev) = fill_device {
-            self.target_id_input = DeviceId::parse_flexible(&dev.device_id)
-                .map(DeviceId::to_grouped)
-                .unwrap_or(dev.device_id);
+            let parsed = DeviceId::parse_flexible(&dev.device_id).ok();
+            let compact = parsed
+                .map(DeviceId::to_compact)
+                .unwrap_or_else(|| dev.device_id.clone());
+            if self.last_target_id_compact.as_deref() != Some(compact.as_str()) {
+                self.code_input.clear();
+                self.last_target_id_compact = Some(compact);
+            }
+            self.target_id_input = parsed.map(DeviceId::to_grouped).unwrap_or(dev.device_id);
+            self.connect_error = None;
+            self.focus_code_input = true;
             self.nav_tab = NavTab::Remote;
         }
     }
 
     fn render_settings_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: Palette) {
+        let has_update = self.has_pending_update();
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("设置")
-                    .size(20.0)
-                    .strong()
-                    .color(p.text_primary),
-            );
-            ui.add_space(12.0);
-            segmented_tabs(
+            card_header(ui, p, Icon::Settings, "设置", None);
+            ui.add_space(10.0);
+            icon_segmented_tabs(
                 ui,
                 p,
                 &mut self.settings_tab,
                 &[
-                    (SettingsTab::General, "常规"),
-                    (SettingsTab::Security, "安全"),
-                    (SettingsTab::Keyboard, "键盘"),
-                    (SettingsTab::Network, "网络"),
+                    (SettingsTab::General, Icon::Sliders, "常规", false),
+                    (SettingsTab::Security, Icon::Shield, "安全", false),
+                    (SettingsTab::Keyboard, Icon::Keyboard, "键盘", false),
+                    (SettingsTab::Network, Icon::Network, "网络", false),
+                    (SettingsTab::About, Icon::Info, "关于", has_update),
                 ],
             );
         });
@@ -2743,17 +2934,13 @@ impl RmtDeskApp {
             SettingsTab::Security => self.render_settings_security(ui, p),
             SettingsTab::Keyboard => self.render_settings_keyboard(ui, p),
             SettingsTab::Network => self.render_settings_network(ctx, ui, p),
+            SettingsTab::About => self.render_settings_about(ctx, ui, p),
         }
     }
 
     fn render_settings_general(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: Palette) {
         surface_card(p).show(ui, |ui| {
-            ui.label(
-                RichText::new("启动与系统行为")
-                    .size(15.0)
-                    .strong()
-                    .color(p.text_primary),
-            );
+            card_header(ui, p, Icon::Sliders, "启动与系统行为", None);
             ui.add_space(14.0);
 
             let mut dirty = false;
@@ -2837,12 +3024,7 @@ impl RmtDeskApp {
         ui.add_space(12.0);
 
         surface_card(p).show(ui, |ui| {
-            ui.label(
-                RichText::new("外观与远控偏好")
-                    .size(15.0)
-                    .strong()
-                    .color(p.text_primary),
-            );
+            card_header(ui, p, Icon::Monitor, "外观与远控偏好", None);
             ui.add_space(12.0);
             let mut dirty = false;
 
@@ -2891,21 +3073,78 @@ impl RmtDeskApp {
                 self.config.save(&self.data_dir);
             }
         });
+
+        ui.add_space(12.0);
+
+        surface_card(p).show(ui, |ui| {
+            card_header(
+                ui,
+                p,
+                Icon::Folder,
+                "文件接收目录",
+                Some("被远程协助时接收到的文件将保存于此，更改后立即对新传输生效"),
+            );
+            ui.add_space(12.0);
+
+            let effective_dir = self
+                .config
+                .file_receive_dir
+                .clone()
+                .unwrap_or_else(default_receive_dir);
+            let is_custom = self.config.file_receive_dir.is_some();
+
+            inset_plate(p).show(ui, |ui| {
+                ui.set_width((ui.available_width()).max(120.0));
+                ui.horizontal_wrapped(|ui| {
+                    draw_icon(ui, Icon::Folder, 14.0, p.accent_text);
+                    ui.label(
+                        RichText::new(effective_dir.display().to_string())
+                            .monospace()
+                            .size(12.0)
+                            .color(p.text_primary),
+                    );
+                });
+            });
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if icon_pill_button(ui, p, Icon::Folder, "选择目录", true).clicked() {
+                    match pick_receive_folder(&effective_dir) {
+                        Ok(Some(chosen)) => {
+                            self.config.file_receive_dir = Some(chosen.clone());
+                            self.file_receive_dir_tx.send_replace(chosen);
+                            self.config.save(&self.data_dir);
+                            self.show_toast("已更新文件接收目录", false);
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            self.show_toast("打开目录选择器失败", true);
+                        }
+                    }
+                }
+                if icon_pill_button(ui, p, Icon::ExternalLink, "打开目录", false).clicked() {
+                    let _ = std::fs::create_dir_all(&effective_dir);
+                    if open_folder(&effective_dir).is_err() {
+                        self.show_toast("无法打开接收目录", true);
+                    }
+                }
+                if is_custom && icon_pill_button(ui, p, Icon::Refresh, "恢复默认", false).clicked() {
+                    let def = default_receive_dir();
+                    self.config.file_receive_dir = None;
+                    self.file_receive_dir_tx.send_replace(def);
+                    self.config.save(&self.data_dir);
+                    self.show_toast("已恢复默认文件接收目录", false);
+                }
+            });
+        });
     }
 
     fn render_settings_security(&mut self, ui: &mut egui::Ui, p: Palette) {
         surface_card(p).show(ui, |ui| {
-            ui.label(
-                RichText::new("远程协助安全")
-                    .size(15.0)
-                    .strong()
-                    .color(p.text_primary),
-            );
+            card_header(ui, p, Icon::Shield, "远程协助安全", Some("控制访问授权方式与文件互传权限"));
             ui.add_space(14.0);
 
             let mut dirty = false;
 
-            // 1. Master switch: Allow remote assist (default ON)
             if toggle_row(
                 ui,
                 p,
@@ -2921,7 +3160,6 @@ impl RmtDeskApp {
             hairline_divider(ui, p.hairline);
             ui.add_space(12.0);
 
-            // 2. Primary dropdown: Connection authentication mode (default: 验证码连接)
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -2955,7 +3193,6 @@ impl RmtDeskApp {
                 });
             });
 
-            // 3. Secondary dropdown: Code verification kind (default: 同时使用两种验证码)
             if self.config.connect_auth_mode.uses_code() {
                 ui.add_space(12.0);
                 hairline_divider(ui, p.hairline);
@@ -2992,16 +3229,18 @@ impl RmtDeskApp {
                     });
                 });
 
-                // 4. Custom verification code view / set / modify
                 if self.config.code_verification_kind.allows_custom() {
                     ui.add_space(12.0);
                     inset_plate(p).show(ui, |ui| {
                         ui.set_width((ui.available_width()).max(120.0));
-                        ui.label(
-                            RichText::new("自定义验证码（支持设置、修改与点击查看）")
-                                .size(12.5)
-                                .color(p.text_secondary),
-                        );
+                        ui.horizontal(|ui| {
+                            draw_icon(ui, Icon::Lock, 13.0, p.text_secondary);
+                            ui.label(
+                                RichText::new("自定义验证码（支持设置、修改与点击查看）")
+                                    .size(12.5)
+                                    .color(p.text_secondary),
+                            );
+                        });
                         ui.add_space(8.0);
                         self.render_custom_code_block(ui, p, "sec_custom_code_input", false);
                     });
@@ -3012,7 +3251,6 @@ impl RmtDeskApp {
             hairline_divider(ui, p.hairline);
             ui.add_space(12.0);
 
-            // 5. File transfer permission when being assisted
             if toggle_row(
                 ui,
                 p,
@@ -3032,12 +3270,7 @@ impl RmtDeskApp {
 
     fn render_settings_keyboard(&mut self, ui: &mut egui::Ui, p: Palette) {
         surface_card(p).show(ui, |ui| {
-            ui.label(
-                RichText::new("功能快捷键")
-                    .size(15.0)
-                    .strong()
-                    .color(p.text_primary),
-            );
+            card_header(ui, p, Icon::Keyboard, "功能快捷键", Some("配置远控窗口内的快捷控制热键"));
             ui.add_space(12.0);
 
             let mut dirty = false;
@@ -3152,13 +3385,14 @@ impl RmtDeskApp {
 
     fn render_settings_network(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: Palette) {
         surface_card(p).show(ui, |ui| {
-            ui.label(
-                RichText::new("网络与内置服务")
-                    .size(15.0)
-                    .strong()
-                    .color(p.text_primary),
+            card_header(
+                ui,
+                p,
+                Icon::Network,
+                "网络与内置服务",
+                Some("内置信令服务默认在后台运行，可按需切换自定义公网服务器"),
             );
-            ui.add_space(12.0);
+            ui.add_space(14.0);
 
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("内置端口").size(13.0).color(p.text_secondary));
@@ -3185,11 +3419,13 @@ impl RmtDeskApp {
                         p.success_soft_bg,
                         p.success_text,
                     );
-                    if secondary_button(ui, p, "复制", 30.0).clicked() {
+                    if icon_pill_button(ui, p, Icon::Copy, "复制", false).clicked() {
                         let _ = clipboard_set_text(&lan_addr);
                         self.show_toast("已复制局域网地址", false);
                     }
-                } else if primary_button(ui, p, "启动内置服务", Vec2::new(112.0, 32.0)).clicked() {
+                } else if primary_button(ui, p, Some(Icon::Network), "启动内置服务", Vec2::new(124.0, 32.0))
+                    .clicked()
+                {
                     if let Ok(port) = self.embedded_port_input.trim().parse::<u16>() {
                         self.config.embedded_server_port = port;
                     }
@@ -3223,7 +3459,9 @@ impl RmtDeskApp {
                     128.0,
                     true,
                 );
-                if primary_button(ui, p, "保存并重连", Vec2::new(98.0, 32.0)).clicked() {
+                if primary_button(ui, p, Some(Icon::Check), "保存并重连", Vec2::new(112.0, 32.0))
+                    .clicked()
+                {
                     self.config.server_addr = self.server_addr_input.trim().to_string();
                     self.config.server_token = self.server_token_input.trim().to_string();
                     self.config.save(&self.data_dir);
@@ -3270,56 +3508,51 @@ impl RmtDeskApp {
         });
     }
 
-    fn render_about_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: Palette) {
-        ui.label(
-            RichText::new("关于 RMTDesk")
-                .size(20.0)
-                .strong()
-                .color(p.text_primary),
-        );
-        ui.add_space(14.0);
-
+    fn render_settings_about(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: Palette) {
+        // 1. Product Showcase Hero Card
         surface_card(p).show(ui, |ui| {
             ui.horizontal(|ui| {
-                Frame::none()
-                    .fill(p.accent)
-                    .rounding(Rounding::same(14.0))
-                    .inner_margin(Margin::symmetric(18.0, 12.0))
-                    .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                brand_badge(ui, p, 56.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("R")
-                                .size(28.0)
+                            RichText::new("RMTDesk")
+                                .size(20.0)
                                 .strong()
-                                .color(Color32::WHITE),
+                                .color(p.text_primary),
+                        );
+                        status_pill(
+                            ui,
+                            p.accent,
+                            &format!("v{}", env!("CARGO_PKG_VERSION")),
+                            p.accent_soft_bg,
+                            p.accent_text,
                         );
                     });
-                ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
                     ui.label(
-                        RichText::new(format!("RMTDesk v{}", env!("CARGO_PKG_VERSION")))
-                            .size(19.0)
-                            .strong()
-                            .color(p.text_primary),
-                    );
-                    ui.label(
-                        RichText::new("跨平台高性能原生远程桌面 · C11 + Rust · 零信任 E2EE")
+                        RichText::new("跨平台高性能原生远程桌面 · C11 + Rust · MIT 开源协议")
                             .size(12.5)
                             .color(p.text_secondary),
                     );
-                    ui.label(
-                        RichText::new("开源协议：MIT License · 支持 Windows / macOS")
-                            .size(12.0)
-                            .color(p.text_muted),
-                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        icon_badge(ui, Icon::Lock, "端到端加密", p.track_bg, p.text_muted);
+                        icon_badge(ui, Icon::Gauge, "硬件编解码", p.track_bg, p.text_muted);
+                        icon_badge(ui, Icon::Monitor, "多屏拓扑", p.track_bg, p.text_muted);
+                        icon_badge(ui, Icon::Shield, "Windows / macOS", p.track_bg, p.text_muted);
+                    });
                 });
             });
-            ui.add_space(14.0);
+            ui.add_space(16.0);
+            hairline_divider(ui, p.hairline);
+            ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
-                if secondary_button(ui, p, "打开 GitHub 仓库", 32.0).clicked() {
+                if icon_pill_button(ui, p, Icon::ExternalLink, "GitHub 源码仓库", false).clicked() {
                     let _ = open_url(GITHUB_REPO_URL);
                 }
-                if secondary_button(ui, p, "查看发布版本", 32.0).clicked() {
+                if icon_pill_button(ui, p, Icon::ExternalLink, "历史发布版本", false).clicked() {
                     let _ = open_url(GITHUB_RELEASES_PAGE);
                 }
             });
@@ -3327,6 +3560,7 @@ impl RmtDeskApp {
 
         ui.add_space(12.0);
 
+        // 2. Online Software Update Card
         let current_state = self
             .update_state
             .lock()
@@ -3336,19 +3570,14 @@ impl RmtDeskApp {
 
         surface_card(p).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("软件更新")
-                        .size(15.0)
-                        .strong()
-                        .color(p.text_primary),
-                );
+                card_header(ui, p, Icon::Download, "软件更新", Some("通过 GitHub Releases 检测并在线升级"));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let busy = matches!(
                         current_state,
                         UpdateState::Checking | UpdateState::Downloading { .. }
                     );
                     ui.add_enabled_ui(!busy, |ui| {
-                        if secondary_button(ui, p, "检查更新", 32.0).clicked() {
+                        if icon_pill_button(ui, p, Icon::Refresh, "检查更新", true).clicked() {
                             spawn_check_update(Arc::clone(&self.update_state), ctx.clone());
                         }
                     });
@@ -3360,7 +3589,7 @@ impl RmtDeskApp {
                 UpdateState::Idle => {
                     ui.label(
                         RichText::new(format!(
-                            "当前版本：v{}（点击「检查更新」自动检测 GitHub 最新版本）",
+                            "当前版本：v{}（点击「检查更新」自动检测最新版本）",
                             env!("CARGO_PKG_VERSION")
                         ))
                         .size(13.0)
@@ -3414,8 +3643,14 @@ impl RmtDeskApp {
                     ui.add_space(12.0);
                     ui.horizontal_wrapped(|ui| {
                         if info.msi_url.is_some()
-                            && primary_button(ui, p, "下载并在线升级", Vec2::new(132.0, 36.0))
-                                .clicked()
+                            && primary_button(
+                                ui,
+                                p,
+                                Some(Icon::Download),
+                                "下载并在线升级",
+                                Vec2::new(146.0, 36.0),
+                            )
+                            .clicked()
                         {
                             spawn_download_update(
                                 info.clone(),
@@ -3423,7 +3658,9 @@ impl RmtDeskApp {
                                 ctx.clone(),
                             );
                         }
-                        if secondary_button(ui, p, "在浏览器打开", 36.0).clicked() {
+                        if icon_pill_button(ui, p, Icon::ExternalLink, "在浏览器打开", false)
+                            .clicked()
+                        {
                             let _ = open_url(&info.html_url);
                         }
                     });
@@ -3465,7 +3702,14 @@ impl RmtDeskApp {
                         p.success_text,
                     );
                     ui.add_space(12.0);
-                    if primary_button(ui, p, "立即安装并重启升级", Vec2::new(160.0, 38.0)).clicked()
+                    if primary_button(
+                        ui,
+                        p,
+                        Some(Icon::Check),
+                        "立即安装并重启升级",
+                        Vec2::new(172.0, 38.0),
+                    )
+                    .clicked()
                     {
                         install_msi_path = Some(msi_path);
                     }
@@ -3528,7 +3772,15 @@ impl RmtDeskApp {
                         color: Color32::from_black_alpha(if p.dark { 110 } else { 28 }),
                     })
                     .show(ui, |ui| {
-                        ui.label(RichText::new(&toast.message).color(txt).size(12.5));
+                        ui.horizontal(|ui| {
+                            draw_icon(
+                                ui,
+                                if toast.is_error { Icon::Info } else { Icon::Check },
+                                13.5,
+                                txt,
+                            );
+                            ui.label(RichText::new(&toast.message).color(txt).size(12.5));
+                        });
                     });
             });
     }
@@ -3567,8 +3819,14 @@ impl RmtDeskApp {
                 ui.add_space(16.0);
                 ui.horizontal_wrapped(|ui| {
                     if self.config.close_to_tray
-                        && primary_button(ui, p, "断开并隐藏到托盘", Vec2::new(146.0, 34.0))
-                            .clicked()
+                        && primary_button(
+                            ui,
+                            p,
+                            None,
+                            "断开并隐藏到托盘",
+                            Vec2::new(146.0, 34.0),
+                        )
+                        .clicked()
                     {
                         self.close_confirm_open = false;
                         self.disconnect_viewer_now(ctx, None);
@@ -3643,7 +3901,6 @@ impl eframe::App for RmtDeskApp {
                                 NavTab::Remote => self.render_remote_tab(ctx, ui, p),
                                 NavTab::Devices => self.render_devices_tab(ui, p),
                                 NavTab::Settings => self.render_settings_tab(ctx, ui, p),
-                                NavTab::About => self.render_about_tab(ctx, ui, p),
                             });
                     });
             });
@@ -3691,6 +3948,7 @@ struct HostDispatcherDeps {
     host_ctrl_slot: Arc<StdMutex<Option<mpsc::Sender<HostControlCmd>>>>,
     viewer_active_flag: Arc<AtomicBool>,
     host_prefs: Arc<StdMutex<HostRuntimePrefs>>,
+    file_receive_dir_rx: watch::Receiver<PathBuf>,
     ctx: egui::Context,
 }
 
@@ -3729,7 +3987,7 @@ fn spawn_host_background_dispatcher(
             let cfg = HostSessionConfig {
                 capture_source: deps.capture_source,
                 audio_source: AudioSource::NativeLoopback,
-                file_receive_dir: default_receive_dir(),
+                file_receive_dir: deps.file_receive_dir_rx.clone(),
                 auto_clipboard: prefs.auto_clipboard,
                 allow_file_transfer: prefs.allow_file_transfer,
                 auto_accept: false,

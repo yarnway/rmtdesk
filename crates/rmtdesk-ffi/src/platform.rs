@@ -1,5 +1,5 @@
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 use rmtdesk_proto::session::{MonitorInfo, ALL_MONITORS_INDEX};
@@ -88,6 +88,31 @@ pub fn pick_file_to_send() -> Option<PathBuf> {
     None
 }
 
+pub fn pick_receive_folder(initial: &Path) -> Result<Option<PathBuf>, FfiError> {
+    let initial = CString::new(initial.to_str().ok_or(FfiError::InvalidArg)?)
+        .map_err(|_| FfiError::InvalidArg)?;
+    let mut buffer = vec![0 as c_char; 4 * 32_768];
+    let result = unsafe {
+        sys::rmtdesk_pick_folder_utf8(initial.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32)
+    };
+    match FfiError::from_code(result) {
+        Ok(()) => {
+            let path = unsafe { CStr::from_ptr(buffer.as_ptr()) };
+            Ok(Some(
+                path.to_str().map_err(|_| FfiError::InvalidArg)?.into(),
+            ))
+        }
+        Err(FfiError::NoFrame) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn open_folder(path: &Path) -> Result<(), FfiError> {
+    let path = CString::new(path.to_str().ok_or(FfiError::InvalidArg)?)
+        .map_err(|_| FfiError::InvalidArg)?;
+    FfiError::from_code(unsafe { sys::rmtdesk_open_folder(path.as_ptr()) })
+}
+
 pub fn enum_monitors() -> Vec<MonitorInfo> {
     let mut raw = [sys::RmtdeskMonitorInfo {
         index: 0,
@@ -150,7 +175,12 @@ pub fn secret_protect(plain: &[u8]) -> Result<Vec<u8>, FfiError> {
     let mut ptr_out: *mut u8 = ptr::null_mut();
     let mut out_len = 0u32;
     let rc = unsafe {
-        sys::rmtdesk_secret_protect(plain.as_ptr(), plain.len() as u32, &mut ptr_out, &mut out_len)
+        sys::rmtdesk_secret_protect(
+            plain.as_ptr(),
+            plain.len() as u32,
+            &mut ptr_out,
+            &mut out_len,
+        )
     };
     FfiError::from_code(rc)?;
     let slice = unsafe { std::slice::from_raw_parts(ptr_out, out_len as usize) };
@@ -189,7 +219,9 @@ pub fn clipboard_set_text(text: &str) -> Result<(), FfiError> {
 pub fn clipboard_get_text() -> Result<String, FfiError> {
     let mut out: *mut c_char = ptr::null_mut();
     FfiError::from_code(unsafe { sys::rmtdesk_clipboard_get_utf8(&mut out) })?;
-    let s = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+    let s = unsafe { CStr::from_ptr(out) }
+        .to_string_lossy()
+        .into_owned();
     unsafe { sys::rmtdesk_free(out.cast()) };
     Ok(s)
 }
@@ -240,7 +272,8 @@ mod tests {
         assert!(!mons.is_empty(), "should detect at least one monitor");
         let vrect = virtual_screen_rect();
         assert!(vrect.width > 0 && vrect.height > 0);
-        let cap_all = DesktopCapturer::new(ALL_MONITORS_INDEX).expect("create all-monitors capturer");
+        let cap_all =
+            DesktopCapturer::new(ALL_MONITORS_INDEX).expect("create all-monitors capturer");
         let (aw, ah) = cap_all.dimensions();
         assert!(aw > 0 && ah > 0);
         let mut cap = DesktopCapturer::new(0).expect("create capturer");

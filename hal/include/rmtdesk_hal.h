@@ -147,6 +147,8 @@ int32_t rmtdesk_window_set_visible(const char* title_substring, int32_t visible)
 int32_t rmtdesk_window_post_close(const char* title_substring);
 void rmtdesk_show_error_dialog(const char* title_utf8, const char* message_utf8);
 int32_t rmtdesk_pick_file_utf8(char* out_path, uint32_t cap);
+int32_t rmtdesk_pick_folder_utf8(const char* initial_path, char* out_path, uint32_t cap);
+int32_t rmtdesk_open_folder(const char* path_utf8);
 int32_t rmtdesk_open_url(const char* url_utf8);
 int32_t rmtdesk_launch_msi_installer(const char* msi_path_utf8);
 int32_t rmtdesk_autostart_get(void);

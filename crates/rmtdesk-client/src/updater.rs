@@ -71,6 +71,13 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     }
 }
 
+fn select_windows_msi(assets: &[GhAsset], windows7: bool) -> Option<&GhAsset> {
+    assets.iter().find(|asset| {
+        let name = asset.name.to_ascii_lowercase();
+        name.ends_with(".msi") && name.ends_with("-win7-x64.msi") == windows7
+    })
+}
+
 pub fn spawn_check_update(state: Arc<Mutex<UpdateState>>, ctx: egui::Context) {
     if let Ok(mut guard) = state.lock() {
         *guard = UpdateState::Checking;
@@ -83,12 +90,17 @@ pub fn spawn_check_update(state: Arc<Mutex<UpdateState>>, ctx: egui::Context) {
         let result = match http_get_text(GITHUB_LATEST_API, &ua) {
             Ok(json) => match serde_json::from_str::<GhRelease>(&json) {
                 Ok(rel) => {
-                    let latest_clean = rel.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
+                    let latest_clean = rel
+                        .tag_name
+                        .trim()
+                        .trim_start_matches(['v', 'V'])
+                        .to_string();
                     if is_newer_version(current, &latest_clean) {
-                        let msi_asset = rel
-                            .assets
-                            .iter()
-                            .find(|a| a.name.to_ascii_lowercase().ends_with(".msi"));
+                        let msi_asset = if cfg!(windows) {
+                            select_windows_msi(&rel.assets, cfg!(target_vendor = "win7"))
+                        } else {
+                            None
+                        };
                         UpdateState::Available(ReleaseInfo {
                             version: latest_clean,
                             notes: rel.body.trim().to_string(),
@@ -117,10 +129,16 @@ pub fn spawn_check_update(state: Arc<Mutex<UpdateState>>, ctx: egui::Context) {
     });
 }
 
-pub fn spawn_download_update(info: ReleaseInfo, state: Arc<Mutex<UpdateState>>, ctx: egui::Context) {
+pub fn spawn_download_update(
+    info: ReleaseInfo,
+    state: Arc<Mutex<UpdateState>>,
+    ctx: egui::Context,
+) {
     let Some(url) = info.msi_url.clone() else {
         if let Ok(mut guard) = state.lock() {
-            *guard = UpdateState::Error("该版本未提供 Windows MSI 安装包，请前往 GitHub 手动下载".into());
+            *guard = UpdateState::Error(
+                "该版本未提供 Windows MSI 安装包，请前往 GitHub 手动下载".into(),
+            );
         }
         ctx.request_repaint();
         return;
@@ -190,5 +208,23 @@ mod tests {
         assert!(is_newer_version("0.7.0", "0.8.0"));
         assert!(!is_newer_version("0.7.0", "v0.7.0"));
         assert!(!is_newer_version("0.7.0", "0.6.9"));
+    }
+
+    #[test]
+    fn selects_only_the_msi_for_the_installed_windows_variant() {
+        let assets =
+            ["RMTDesk-0.12.0-win7-x64.msi", "RMTDesk-0.12.0-x64.msi"].map(|name| GhAsset {
+                name: name.into(),
+                browser_download_url: String::new(),
+            });
+        assert_eq!(
+            select_windows_msi(&assets, true).unwrap().name,
+            assets[0].name
+        );
+        assert_eq!(
+            select_windows_msi(&assets, false).unwrap().name,
+            assets[1].name
+        );
+        assert!(select_windows_msi(&assets[1..], true).is_none());
     }
 }

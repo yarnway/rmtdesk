@@ -1,9 +1,11 @@
 #define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
 #include <wincrypt.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -127,6 +129,75 @@ int32_t rmtdesk_open_url(const char* url_utf8) {
     if (MultiByteToWideChar(CP_UTF8, 0, url_utf8, -1, wurl, 1024) <= 0) return RMTDESK_ERR_INVALID_ARG;
     INT_PTR rc = (INT_PTR)ShellExecuteW(NULL, L"open", wurl, NULL, NULL, SW_SHOWNORMAL);
     return rc > 32 ? RMTDESK_OK : RMTDESK_ERR_PLATFORM;
+}
+
+static wchar_t* utf8_path_to_wide(const char* path) {
+    if (!path || !path[0]) return NULL;
+    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    if (length <= 0) return NULL;
+    wchar_t* wide = (wchar_t*)malloc((size_t)length * sizeof(*wide));
+    if (wide && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, length)) {
+        free(wide);
+        return NULL;
+    }
+    return wide;
+}
+
+int32_t rmtdesk_open_folder(const char* path_utf8) {
+    wchar_t* path = utf8_path_to_wide(path_utf8);
+    if (!path) return RMTDESK_ERR_INVALID_ARG;
+    DWORD attributes = GetFileAttributesW(path);
+    INT_PTR result = 0;
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        result = (INT_PTR)ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL);
+    }
+    free(path);
+    return result > 32 ? RMTDESK_OK : RMTDESK_ERR_PLATFORM;
+}
+
+int32_t rmtdesk_pick_folder_utf8(const char* initial_path, char* out_path, uint32_t cap) {
+    if (!out_path || cap == 0) return RMTDESK_ERR_INVALID_ARG;
+    HRESULT init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(init)) return RMTDESK_ERR_PLATFORM;
+
+    IFileOpenDialog* dialog = NULL;
+    IShellItem* selected = NULL;
+    wchar_t* path = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
+                                  &IID_IFileOpenDialog, (void**)&dialog);
+    if (SUCCEEDED(hr)) {
+        FILEOPENDIALOGOPTIONS options;
+        hr = IFileOpenDialog_GetOptions(dialog, &options);
+        if (SUCCEEDED(hr)) {
+            hr = IFileOpenDialog_SetOptions(dialog, options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        }
+    }
+    if (SUCCEEDED(hr)) {
+        IFileOpenDialog_SetTitle(dialog, L"选择文件接收目录");
+        wchar_t* initial = utf8_path_to_wide(initial_path);
+        IShellItem* start = NULL;
+        if (initial && SUCCEEDED(SHCreateItemFromParsingName(initial, NULL, &IID_IShellItem, (void**)&start))) {
+            IFileOpenDialog_SetFolder(dialog, start);
+            IShellItem_Release(start);
+        }
+        free(initial);
+        hr = IFileOpenDialog_Show(dialog, find_window_by_title("RMTDesk", 1));
+    }
+    if (SUCCEEDED(hr)) hr = IFileOpenDialog_GetResult(dialog, &selected);
+    if (SUCCEEDED(hr)) hr = IShellItem_GetDisplayName(selected, SIGDN_FILESYSPATH, &path);
+
+    int32_t result = RMTDESK_ERR_PLATFORM;
+    if (SUCCEEDED(hr) && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1,
+                                            out_path, (int)cap, NULL, NULL) > 0) {
+        result = RMTDESK_OK;
+    } else if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+        result = RMTDESK_ERR_NO_FRAME;
+    }
+    CoTaskMemFree(path);
+    if (selected) IShellItem_Release(selected);
+    if (dialog) IFileOpenDialog_Release(dialog);
+    CoUninitialize();
+    return result;
 }
 
 int32_t rmtdesk_launch_msi_installer(const char* msi_path_utf8) {

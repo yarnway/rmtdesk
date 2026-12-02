@@ -184,6 +184,14 @@ static int init_dxgi(RmtdeskCapturer* cap) {
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, (UINT)(sizeof(levels) / sizeof(levels[0])),
         D3D11_SDK_VERSION, &cap->device, &chosen_level, &cap->ctx
     );
+    if (hr == E_INVALIDARG) {
+        /* The Windows 7 D3D runtime can reject a list containing feature level 11.1. */
+        hr = D3D11CreateDevice(
+            (IDXGIAdapter*)chosen_adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels + 1, (UINT)(sizeof(levels) / sizeof(levels[0]) - 1),
+            D3D11_SDK_VERSION, &cap->device, &chosen_level, &cap->ctx
+        );
+    }
     IDXGIAdapter1_Release(chosen_adapter);
     if (FAILED(hr) || !cap->device) {
         IDXGIOutput_Release(chosen_output);

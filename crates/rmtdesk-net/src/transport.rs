@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
@@ -40,7 +40,7 @@ pub enum RawSender {
 
 pub enum RawReceiver {
     Udp(UdpChannel),
-    Tcp(OwnedReadHalf),
+    Tcp(TcpFrameReader<OwnedReadHalf>),
 }
 
 pub struct TransportSender {
@@ -60,6 +60,7 @@ impl Clone for TransportSender {
 pub struct TransportReceiver {
     raw: RawReceiver,
     cipher: Arc<Mutex<SessionCipher>>,
+    pending_packet: Option<Vec<u8>>,
 }
 
 impl TransportSender {
@@ -91,12 +92,18 @@ impl TransportSender {
 impl TransportReceiver {
     pub async fn recv(&mut self) -> Result<SessionMsg, NetError> {
         loop {
-            let sealed = match &mut self.raw {
-                RawReceiver::Udp(ch) => ch.recv().await?.payload,
-                RawReceiver::Tcp(r) => read_tcp_frame(r).await?,
-            };
+            if self.pending_packet.is_none() {
+                self.pending_packet = Some(match &mut self.raw {
+                    RawReceiver::Udp(ch) => ch.recv().await?.payload,
+                    RawReceiver::Tcp(r) => r.recv().await?,
+                });
+            }
             let plain = {
                 let mut c = self.cipher.lock().await;
+                let sealed = self
+                    .pending_packet
+                    .take()
+                    .expect("packet ready for decryption");
                 match c.open(&sealed) {
                     Ok(p) => p,
                     Err(e) => {
@@ -139,7 +146,7 @@ impl RawPeerLink {
         let bytes = tokio::time::timeout(Duration::from_secs(12), async {
             match &mut self.raw_rx {
                 RawReceiver::Udp(ch) => Ok(ch.recv().await?.payload),
-                RawReceiver::Tcp(r) => read_tcp_frame(r).await,
+                RawReceiver::Tcp(r) => r.recv().await,
             }
         })
         .await
@@ -160,6 +167,7 @@ impl RawPeerLink {
             receiver: TransportReceiver {
                 raw: self.raw_rx,
                 cipher: shared,
+                pending_packet: None,
             },
         }
     }
@@ -208,7 +216,10 @@ pub async fn establish_peer_link(params: PeerLinkParams<'_>) -> Result<RawPeerLi
                 raw_rx: RawReceiver::Udp(ch),
             });
         }
-        debug!(session_id, "Tier-1 Direct UDP punch timed out, falling back to Tier-2 UDP Relay");
+        debug!(
+            session_id,
+            "Tier-1 Direct UDP punch timed out, falling back to Tier-2 UDP Relay"
+        );
     }
 
     // Tier 2: Zero-HoL UDP Relay (avoids TCP Head-of-Line blocking on lossy WAN links)
@@ -231,7 +242,10 @@ pub async fn establish_peer_link(params: PeerLinkParams<'_>) -> Result<RawPeerLi
                 raw_rx: RawReceiver::Udp(ch),
             });
         }
-        debug!(session_id, "Tier-2 UDP Relay timed out, falling back to Tier-3 TCP Relay");
+        debug!(
+            session_id,
+            "Tier-2 UDP Relay timed out, falling back to Tier-3 TCP Relay"
+        );
     }
 
     // Tier 3: TCP Relay Fallback (penetrates strict UDP-blocking firewalls)
@@ -241,7 +255,7 @@ pub async fn establish_peer_link(params: PeerLinkParams<'_>) -> Result<RawPeerLi
     Ok(RawPeerLink {
         kind: ActiveTransportKind::TcpRelay,
         raw_tx: RawSender::Tcp(Arc::new(Mutex::new(w))),
-        raw_rx: RawReceiver::Tcp(r),
+        raw_rx: RawReceiver::Tcp(TcpFrameReader::new(r)),
     })
 }
 
@@ -275,7 +289,12 @@ async fn try_direct_udp_punch(
         let wait = next_send
             .saturating_duration_since(Instant::now())
             .min(deadline.saturating_duration_since(Instant::now()));
-        if let Ok(Ok((n, src))) = tokio::time::timeout(wait.max(Duration::from_millis(5)), socket.recv_from(&mut buf)).await {
+        if let Ok(Ok((n, src))) = tokio::time::timeout(
+            wait.max(Duration::from_millis(5)),
+            socket.recv_from(&mut buf),
+        )
+        .await
+        {
             if let Some((sid, from_host, is_ack)) = parse_punch_packet(&buf[..n]) {
                 if sid == session_id && from_host != is_host {
                     confirmed_peer = Some(src);
@@ -306,8 +325,16 @@ async fn try_udp_relay_punch(
     is_host: bool,
 ) -> bool {
     let deadline = Instant::now() + UDP_RELAY_PUNCH_TIMEOUT;
-    let hello = wrap_udp_relay(session_id, is_host, &make_punch_packet(session_id, is_host, false));
-    let ack = wrap_udp_relay(session_id, is_host, &make_punch_packet(session_id, is_host, true));
+    let hello = wrap_udp_relay(
+        session_id,
+        is_host,
+        &make_punch_packet(session_id, is_host, false),
+    );
+    let ack = wrap_udp_relay(
+        session_id,
+        is_host,
+        &make_punch_packet(session_id, is_host, true),
+    );
 
     let mut heard_peer = false;
     let mut got_ack = false;
@@ -324,7 +351,12 @@ async fn try_udp_relay_punch(
         let wait = next_send
             .saturating_duration_since(Instant::now())
             .min(deadline.saturating_duration_since(Instant::now()));
-        if let Ok(Ok((n, src))) = tokio::time::timeout(wait.max(Duration::from_millis(5)), socket.recv_from(&mut buf)).await {
+        if let Ok(Ok((n, src))) = tokio::time::timeout(
+            wait.max(Duration::from_millis(5)),
+            socket.recv_from(&mut buf),
+        )
+        .await
+        {
             if src != server_udp {
                 continue;
             }
@@ -391,7 +423,10 @@ async fn connect_tcp_relay(
     }
 }
 
-async fn write_tcp_frame(writer: &Arc<Mutex<OwnedWriteHalf>>, payload: &[u8]) -> Result<(), NetError> {
+async fn write_tcp_frame(
+    writer: &Arc<Mutex<OwnedWriteHalf>>,
+    payload: &[u8],
+) -> Result<(), NetError> {
     if payload.len() > MAX_FRAME_LEN {
         return Err(NetError::Proto(rmtdesk_proto::ProtoError::FrameTooLarge(
             payload.len(),
@@ -404,16 +439,77 @@ async fn write_tcp_frame(writer: &Arc<Mutex<OwnedWriteHalf>>, payload: &[u8]) ->
     Ok(())
 }
 
-async fn read_tcp_frame(reader: &mut OwnedReadHalf) -> Result<Vec<u8>, NetError> {
-    let mut len_buf = [0u8; 4];
-    reader.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_FRAME_LEN {
-        return Err(NetError::Proto(rmtdesk_proto::ProtoError::FrameTooLarge(
-            len,
-        )));
+pub struct TcpFrameReader<R> {
+    reader: R,
+    header: [u8; 4],
+    header_read: usize,
+    payload: Vec<u8>,
+    payload_read: usize,
+}
+
+impl<R: AsyncRead + Unpin> TcpFrameReader<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            header: [0; 4],
+            header_read: 0,
+            payload: Vec::new(),
+            payload_read: 0,
+        }
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await?;
-    Ok(buf)
+
+    // The session selects between incoming frames, local commands and timers. Keep
+    // progress in the reader so cancelling a pending recv does not lose bytes.
+    async fn recv(&mut self) -> Result<Vec<u8>, NetError> {
+        while self.header_read < self.header.len() {
+            self.header_read +=
+                read_some(&mut self.reader, &mut self.header[self.header_read..]).await?;
+        }
+        if self.payload.is_empty() {
+            let len = u32::from_be_bytes(self.header) as usize;
+            if len == 0 || len > MAX_FRAME_LEN {
+                return Err(NetError::Proto(rmtdesk_proto::ProtoError::FrameTooLarge(
+                    len,
+                )));
+            }
+            self.payload.resize(len, 0);
+        }
+        while self.payload_read < self.payload.len() {
+            self.payload_read +=
+                read_some(&mut self.reader, &mut self.payload[self.payload_read..]).await?;
+        }
+        self.header_read = 0;
+        self.payload_read = 0;
+        Ok(std::mem::take(&mut self.payload))
+    }
+}
+
+async fn read_some(
+    reader: &mut (impl AsyncRead + Unpin),
+    buffer: &mut [u8],
+) -> std::io::Result<usize> {
+    let read = reader.read(buffer).await?;
+    if read == 0 {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(read)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tcp_relay_keeps_partial_header_and_payload_after_cancellation() {
+        let (mut writer, stream) = tokio::io::duplex(32);
+        let mut reader = TcpFrameReader::new(stream);
+        let deadline = Duration::from_millis(5);
+        writer.write_all(&[0, 0]).await.unwrap();
+        assert!(tokio::time::timeout(deadline, reader.recv()).await.is_err());
+        writer.write_all(&[0, 3, b'a']).await.unwrap();
+        assert!(tokio::time::timeout(deadline, reader.recv()).await.is_err());
+        writer.write_all(b"bc\x00\x00\x00\x01d").await.unwrap();
+        assert_eq!(reader.recv().await.unwrap(), b"abc");
+        assert_eq!(reader.recv().await.unwrap(), b"d");
+    }
 }

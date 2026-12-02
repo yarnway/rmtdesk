@@ -1,13 +1,14 @@
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
 use rmtdesk_ffi::platform::{local_appdata_dir, secret_protect, secret_unprotect};
 use rmtdesk_proto::identity::{DeviceId, DeviceIdentity};
 use rmtdesk_proto::invite::{CodeVerificationKind, ConnectAuthMode};
 use rmtdesk_proto::session::QualityPreset;
 use rmtdesk_proto::signaling::{OsKind, TransportPreference, DEFAULT_SERVER_PORT};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MacKeyMapping {
@@ -34,7 +35,9 @@ impl MacKeyMapping {
     pub fn desc_zh(self) -> &'static str {
         match self {
             Self::SwapCtrlCmd => "远控 macOS 时使用 Ctrl+C/V 即可触发 ⌘C/⌘V，更贴合 Windows 习惯",
-            Self::WinAsCmd => "保留 macOS 原生修饰键区分，Win 键对应 ⌘ Command、Ctrl 对应 ⌃ Control",
+            Self::WinAsCmd => {
+                "保留 macOS 原生修饰键区分，Win 键对应 ⌘ Command、Ctrl 对应 ⌃ Control"
+            }
             Self::None => "直接发送原始虚拟键码，适合已自配键位映射工具的进阶用户",
         }
     }
@@ -107,6 +110,8 @@ pub struct AppConfig {
     pub window_height: f32,
     #[serde(default)]
     pub recent_devices: Vec<SavedDevice>,
+    #[serde(default)]
+    pub file_receive_dir: Option<PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -157,6 +162,7 @@ impl Default for AppConfig {
             window_width: default_win_w(),
             window_height: default_win_h(),
             recent_devices: Vec::new(),
+            file_receive_dir: None,
         }
     }
 }
@@ -199,6 +205,7 @@ impl AppConfig {
                 // Drop legacy 20-char hex recent IDs that cannot parse as 9-digit short IDs
                 cfg.recent_devices
                     .retain(|d| DeviceId::parse_flexible(&d.device_id).is_ok());
+                cfg.sort_recent_devices();
                 return cfg;
             }
         }
@@ -206,11 +213,18 @@ impl AppConfig {
     }
 
     pub fn save(&self, data_dir: &Path) {
-        let _ = fs::create_dir_all(data_dir);
-        let path = data_dir.join("config.json");
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, text);
+        if let Err(error) = self.try_save(data_dir) {
+            tracing::warn!(%error, "failed to save app settings");
         }
+    }
+
+    pub fn try_save(&self, data_dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(data_dir)?;
+        let mut pending = tempfile::NamedTempFile::new_in(data_dir)?;
+        serde_json::to_writer_pretty(pending.as_file_mut(), self)?;
+        pending.as_file().sync_all()?;
+        pending.persist(data_dir.join("config.json"))?;
+        Ok(())
     }
 
     pub fn load_permanent_code(&self) -> Option<String> {
@@ -224,19 +238,21 @@ impl AppConfig {
             .filter(|s| (6..=32).contains(&s.len()))
     }
 
-    pub fn set_permanent_code(&mut self, code: Option<&str>) {
-        match code.map(str::trim).filter(|s| (6..=32).contains(&s.len())) {
+    pub fn set_permanent_code(&mut self, code: Option<&str>) -> Result<(), rmtdesk_ffi::FfiError> {
+        match code.map(str::trim) {
             Some(pwd) => {
-                if let Ok(blob) = secret_protect(pwd.as_bytes()) {
-                    self.permanent_code_blob = Some(blob);
-                    self.permanent_code_enabled = true;
+                if !(6..=32).contains(&pwd.len()) {
+                    return Err(rmtdesk_ffi::FfiError::InvalidArg);
                 }
+                self.permanent_code_blob = Some(secret_protect(pwd.as_bytes())?);
+                self.permanent_code_enabled = true;
             }
             None => {
                 self.permanent_code_enabled = false;
                 self.permanent_code_blob = None;
             }
         }
+        Ok(())
     }
 
     pub fn record_recent_device(&mut self, id: DeviceId, alias_hint: &str, os: OsKind) {
@@ -248,7 +264,7 @@ impl AppConfig {
         if let Some(existing) = self
             .recent_devices
             .iter_mut()
-            .find(|d| d.device_id == compact)
+            .find(|d| DeviceId::parse_flexible(&d.device_id).ok() == Some(id))
         {
             existing.last_connected_unix = now;
             existing.os = os;
@@ -264,14 +280,13 @@ impl AppConfig {
                 pinned: false,
             });
         }
-        self.recent_devices.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then(b.last_connected_unix.cmp(&a.last_connected_unix))
-        });
-        if self.recent_devices.len() > 24 {
-            self.recent_devices.truncate(24);
-        }
+        self.sort_recent_devices();
+        self.recent_devices.truncate(24);
+    }
+
+    pub fn sort_recent_devices(&mut self) {
+        self.recent_devices
+            .sort_by_key(|d| std::cmp::Reverse((d.pinned, d.last_connected_unix)));
     }
 }
 

@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use rmtdesk_net::file_transfer::{compute_file_sha256, TransferStatus};
 use rmtdesk_net::session_mgr::{
     run_host_session, start_viewer_session, AudioSource, CaptureSource, HostControlCmd, HostEvent,
@@ -79,7 +79,7 @@ async fn e2e_direct_p2p_hw_h264_audio_file_transfer_and_seamless_reconnect() {
     // Spawn Host dispatcher
     let host_id_c = Arc::clone(&host_id);
     let invites_c = Arc::clone(&invites);
-    let recv_dir_c = recv_dir.clone();
+    let (receive_folder, recv_dir_c) = watch::channel(recv_dir.clone());
     let (host_ev_tx, mut host_ev_rx) = mpsc::channel::<HostEvent>(128);
     tokio::spawn(async move {
         let mut keep_ctrl_txs = Vec::new();
@@ -206,6 +206,8 @@ async fn e2e_direct_p2p_hw_h264_audio_file_transfer_and_seamless_reconnect() {
     .expect("viewer should receive stereo ADPCM audio packets");
 
     // Verify SHA-256 bit-exact 512 KiB file transfer WHILE video & audio are streaming!
+    let custom_dir = recv_dir.join("接收 文件");
+    receive_folder.send_replace(custom_dir.clone());
     let src_file = recv_dir.join("upload_sample_512k.bin");
     let sample_bytes: Vec<u8> = (0..512 * 1024).map(|i| ((i * 73 + 19) % 251) as u8).collect();
     std::fs::write(&src_file, &sample_bytes).unwrap();
@@ -285,6 +287,7 @@ async fn e2e_direct_p2p_hw_h264_audio_file_transfer_and_seamless_reconnect() {
     .expect("host must receive all input events and verified file");
 
     let saved_path = saw_file_path.unwrap();
+    assert!(std::path::Path::new(&saved_path).starts_with(custom_dir));
     let (_, actual_hash) = compute_file_sha256(std::path::Path::new(&saved_path)).unwrap();
     assert_eq!(actual_hash, expected_hash, "received file SHA-256 must match source");
 
@@ -434,7 +437,7 @@ async fn e2e_udp_relay_and_tcp_relay_tiers_and_unattended_password() {
                             height: 360,
                         },
                         audio_source: AudioSource::Disabled,
-                        file_receive_dir: std::env::temp_dir(),
+                        file_receive_dir: watch::channel(std::env::temp_dir()).1,
                         auto_clipboard: false,
                         allow_file_transfer: true,
                         auto_accept: false,
@@ -543,7 +546,7 @@ async fn e2e_multi_monitor_switch_all_displays_and_refresh() {
                     HostSessionConfig {
                         capture_source: CaptureSource::SyntheticDual,
                         audio_source: AudioSource::Disabled,
-                        file_receive_dir: std::env::temp_dir(),
+                        file_receive_dir: watch::channel(std::env::temp_dir()).1,
                         auto_clipboard: false,
                         allow_file_transfer: true,
                         auto_accept: true,

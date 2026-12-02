@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod icon;
+mod icons;
 mod theme;
 mod updater;
 mod viewer_input;
@@ -308,8 +309,10 @@ fn run_real_machine_benchmark() {
 
     println!("3. Real Hardware H.264 + SSE2 Pipeline Benchmark:");
     bench_codec(1920, 1080, 60, 12_000_000, 60);
-    bench_codec(2560, 1440, 60, 24_000_000, 40);
-    bench_codec(3840, 2160, 60, 45_000_000, 30);
+    if !cfg!(target_vendor = "win7") {
+        bench_codec(2560, 1440, 60, 24_000_000, 40);
+        bench_codec(3840, 2160, 60, 45_000_000, 30);
+    }
 
     println!("4. Live Dual-Peer P2P + File Transfer + Seamless Reconnect Benchmark:");
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -365,7 +368,7 @@ fn run_real_machine_benchmark() {
                         HostSessionConfig {
                             capture_source: CaptureSource::Synthetic { width: 1920, height: 1080 },
                             audio_source: AudioSource::SyntheticTone,
-                            file_receive_dir: d,
+                            file_receive_dir: tokio::sync::watch::channel(d).1,
                             auto_clipboard: false,
                             allow_file_transfer: true,
                             auto_accept: true,

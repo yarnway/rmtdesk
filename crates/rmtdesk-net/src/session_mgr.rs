@@ -227,7 +227,7 @@ enum CaptureThreadCmd {
 pub struct HostSessionConfig {
     pub capture_source: CaptureSource,
     pub audio_source: AudioSource,
-    pub file_receive_dir: PathBuf,
+    pub file_receive_dir: watch::Receiver<PathBuf>,
     pub auto_clipboard: bool,
     /// When false, rejects incoming FileOffer requests from the controlling peer.
     pub allow_file_transfer: bool,
@@ -239,12 +239,21 @@ pub struct HostSessionConfig {
     pub inject_os_input: bool,
 }
 
+pub fn local_video_quality(quality: QualityPreset) -> QualityPreset {
+    // The Windows 7 Media Foundation H.264 decoder only supports up to 1080p.
+    if cfg!(target_vendor = "win7") && !matches!(quality, QualityPreset::Balanced | QualityPreset::Fast) {
+        QualityPreset::Balanced
+    } else {
+        quality
+    }
+}
+
 impl Default for HostSessionConfig {
     fn default() -> Self {
         Self {
             capture_source: CaptureSource::Native,
             audio_source: AudioSource::NativeLoopback,
-            file_receive_dir: default_receive_dir(),
+            file_receive_dir: watch::channel(default_receive_dir()).1,
             auto_clipboard: true,
             allow_file_transfer: true,
             auto_accept: false,
@@ -327,7 +336,7 @@ pub async fn run_host_session(
             quality,
             reconnect_token,
             ..
-        } => (code, quality, reconnect_token),
+        } => (code, local_video_quality(quality), reconnect_token),
         _ => {
             let _ = sender
                 .send_control(&SessionMsg::AuthRejected {
@@ -550,7 +559,7 @@ pub async fn run_host_session(
     };
     let _ = event_tx.send(HostEvent::SharingStarted(stats.clone())).await;
 
-    let mut file_rx_mgr = IncomingTransferManager::new(config.file_receive_dir.clone());
+    let mut file_rx_mgr = IncomingTransferManager::default();
     let mut last_clip_seq = clipboard_sequence();
     let mut last_remote_clip = String::new();
 
@@ -679,6 +688,7 @@ pub async fn run_host_session(
                         }
                     }
                     Ok(SessionMsg::SetQuality(q)) => {
+                        let q = local_video_quality(q);
                         let (eff_tier, new_br) = abr.set_preset(q);
                         let _ = cap_cmd_tx.send(CaptureThreadCmd::SetQuality(eff_tier));
                         let _ = cap_cmd_tx.send(CaptureThreadCmd::SetBitrate(new_br));
@@ -741,7 +751,8 @@ pub async fn run_host_session(
                                 reason: "当前为仅观看模式，不允许文件传输".into(),
                             }).await;
                         } else {
-                            match file_rx_mgr.on_offer(transfer_id, &file_name, total_size, sha256) {
+                            let receive_dir = config.file_receive_dir.borrow().clone();
+                            match file_rx_mgr.on_offer(receive_dir, transfer_id, &file_name, total_size, sha256) {
                                 Ok(()) => {
                                     let _ = sender.send_control(&SessionMsg::FileAccept {
                                         transfer_id,
@@ -1299,6 +1310,7 @@ pub fn start_viewer_session(
     transport_pref: TransportPreference,
     play_audio_to_os: bool,
 ) -> ViewerHandle {
+    let quality = local_video_quality(quality);
     let (cmd_tx, cmd_rx) = mpsc::channel::<ViewerCmd>(256);
     let (phase_tx, phase_rx) = watch::channel(ViewerPhase::Connecting("正在查找远端设备…".into()));
     let (frame_tx, frame_rx) = watch::channel::<Option<DecodedVideoFrame>>(None);
@@ -1819,7 +1831,8 @@ async fn run_viewer_single_attempt(
     let mut clip_tick = tokio::time::interval(Duration::from_millis(600));
     let mut frames_in_window = 0u32;
     let mut bytes_in_window = 0u64;
-    let mut expected_seq = 0u32;
+    let mut expected_seq: Option<u32> = None;
+    let mut decoder_needs_keyframe = false;
     let mut seq_gaps_in_window = 0u32;
     let mut last_fb_time = Instant::now();
     let mut last_pli_sent = Instant::now() - Duration::from_secs(5);
@@ -1892,6 +1905,7 @@ async fn run_viewer_single_attempt(
                         }
                     }
                     Some(ViewerCmd::SetQuality(q)) => {
+                        let q = local_video_quality(q);
                         let _ = sender.send_control(&SessionMsg::SetQuality(q)).await;
                     }
                     Some(ViewerCmd::SwitchMonitor(idx)) => {
@@ -1940,20 +1954,26 @@ async fn run_viewer_single_attempt(
             incoming = receiver.recv() => {
                 match incoming {
                     Ok(SessionMsg::VideoFrame { seq, timestamp_ms, is_keyframe, width, height, data, .. }) => {
-                        if expected_seq > 0 && seq > expected_seq {
-                            let gap = seq - expected_seq;
-                            seq_gaps_in_window = seq_gaps_in_window.saturating_add(gap);
-                            if !is_keyframe && last_pli_sent.elapsed() > Duration::from_millis(400) {
-                                last_pli_sent = Instant::now();
-                                let _ = sender.send_control(&SessionMsg::RequestKeyframe).await;
+                        if let Some(expected) = expected_seq {
+                            let gap = seq.wrapping_sub(expected);
+                            if gap >= (1 << 31) {
+                                continue; // Delayed UDP frame or duplicate.
                             }
+                            seq_gaps_in_window = seq_gaps_in_window.saturating_add(gap);
+                            decoder_needs_keyframe |= gap != 0;
                         }
-                        expected_seq = seq.wrapping_add(1);
+                        expected_seq = Some(seq.wrapping_add(1));
                         frames_in_window += 1;
                         bytes_in_window += data.len() as u64;
                         stats.width = width as u32;
                         stats.height = height as u32;
-                        let _ = dec_in_tx.try_send((seq, timestamp_ms, data));
+                        let queued = (!decoder_needs_keyframe || is_keyframe)
+                            && dec_in_tx.try_send((seq, timestamp_ms, data)).is_ok();
+                        decoder_needs_keyframe = !queued;
+                        if decoder_needs_keyframe && last_pli_sent.elapsed() > Duration::from_millis(400) {
+                            last_pli_sent = Instant::now();
+                            let _ = sender.send_control(&SessionMsg::RequestKeyframe).await;
+                        }
                     }
                     Ok(SessionMsg::AudioFrame { adpcm_data, .. }) => {
                         stats.audio_packets_received += 1;
@@ -2138,6 +2158,16 @@ async fn start_file_upload_offer(
             Ok(f) => f,
             Err(_) => return,
         };
+        if total_size == 0 {
+            let _ = sender_c
+                .send_control(&SessionMsg::FileChunk {
+                    transfer_id,
+                    offset: 0,
+                    data: Vec::new(),
+                })
+                .await;
+            return;
+        }
         let mut buf = vec![0u8; FILE_CHUNK_SIZE];
         let mut offset = 0u64;
         let mut acked = 0u64;
