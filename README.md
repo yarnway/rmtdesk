@@ -1,162 +1,110 @@
-# RMTDesk — 跨平台高性能原生远程桌面（C11 + Rust）
+# RMTDesk
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+RMTDesk 是一款开源的原生远程桌面工具，提供远程协助、桌面控制和只读观看。两端连接到同一台信令服务后，即可通过设备 ID 和验证码发起会话，也可以由被控端手动确认。信令和中继服务可随客户端启动，也可独立部署。
 
-**RMTDesk** 是一款面向 Windows 与 macOS 的高性能原生远程桌面应用，采用 **Rust 核心引擎 + 跨平台统一 C ABI 硬件抽象层（Windows C11 / macOS Objective-C）** 实现，彻底告别 `.NET` / `WebView2` / `Electron`，开箱即用支持 **9 位短设备 ID + 临时/永久自定义验证码** 极速远控。
+[下载最新版本](https://github.com/yarnway/rmtdesk/releases/latest) · [架构设计](docs/ARCHITECTURE.md) · [反馈问题](https://github.com/yarnway/rmtdesk/issues) · [MIT License](LICENSE)
 
-- 源码仓库：[https://github.com/yarnway/rmtdesk](https://github.com/yarnway/rmtdesk)
-- 架构设计：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- 开源协议：[MIT License](LICENSE)
+## 下载与平台支持
 
----
+| 平台 | v1.0.0 下载 | 验证状态 |
+| --- | --- | --- |
+| Windows 11 x64 | [标准安装包](https://github.com/yarnway/rmtdesk/releases/download/v1.0.0/RMTDesk-1.0.0-x64.msi) | 已验证安装升级及远程会话 |
+| Windows 10 x64 | [标准安装包](https://github.com/yarnway/rmtdesk/releases/download/v1.0.0/RMTDesk-1.0.0-x64.msi) | 实机验证待完成 |
+| Windows 7 SP1 x64 | [兼容安装包](https://github.com/yarnway/rmtdesk/releases/download/v1.0.0/RMTDesk-1.0.0-win7-x64.msi) | 已构建，实机验证待完成 |
+| macOS | [从源码构建](#从源码构建) | 实机验证待完成 |
 
-## v1.0.0 更新
+Windows 7 SP1 需要可用的 OpenGL 驱动和 Media Foundation。N/KN 版本需安装相应的 Media Feature Pack。Windows 客户端可在「设置 → 关于」检查更新，应用在启动安装前会核对 GitHub Release 提供的 SHA-256 摘要。
 
-- 远程连接重试时保留最后一帧和显示器标签，右上角显示重连状态和断开操作。
-- 修复 TCP 中继下切换文件传输时可能破坏会话数据流的问题。中断的传输会更新状态并清理未完成的文件。
-- 在线更新使用独立临时目录，并根据 GitHub Release 提供的 SHA-256 校验安装包。可从「设置 → 关于」打开发布页面手动安装。
-- Windows 提供 [常规 x64 安装包和 Windows 7 SP1 兼容包](https://github.com/yarnway/rmtdesk/releases/tag/v1.0.0)。
+## 快速连接
 
-## v0.20.0 更新
+以下步骤适用于两台处于同一局域网的 Windows 电脑。远程会话的两端必须连接到同一台信令服务。
 
-- 「设置 → 网络」提供「不使用代理」和「系统代理」。连接服务与链路选择在后台运行。系统 HTTP 代理可承载连接与 TCP 中继，代理需允许向服务器端口建立 CONNECT 隧道。
-- 每次新连接默认关闭远端声音。远控工具栏的麦克风按钮控制远端系统声音播放，自动重连保留本次会话的选择。
-- 画面解码异常时主动请求关键帧，静止桌面也能及时补帧。键鼠队列拥塞和断线时释放输入焦点，减少按键或鼠标拖拽卡住。正常结束共享时静默返回连接页。
+1. **打开被控端。** 使用默认配置启动 RMTDesk，客户端会启动内置服务。记下这台电脑的局域网 IP 地址，并确认协助端可以访问该地址的 TCP 和 UDP `21116` 端口。
+2. **配置协助端。** 如果 RMTDesk 已运行，先从系统托盘退出，再用 PowerShell 启动。把示例 IP 换成被控电脑的地址。使用自定义安装目录时，请替换可执行文件路径。
 
-## v0.19.0 更新
+   ```powershell
+   & "$env:LOCALAPPDATA\RMTDesk\rmtdesk-client.exe" --server 192.168.1.100:21116
+   ```
 
-- 信令与远程会话增加失联检测，重连保留所选链路的优先级，纯 TCP 中继跳过 UDP 地址探测。
-- 视频队列拥塞时在编码前降速，文件校验移出会话循环，减少对连接和画面处理的阻塞。
-- 必要提示显示在页面标题右侧，复制和常规设置成功时保持安静。
+3. **发起会话。** 两端显示「在线」后，被控端在「接受远程协助」中提供 9 位设备 ID 和临时验证码，或点击「复制邀请」。协助端填入设备 ID 和验证码，也可以把邀请直接粘贴到设备 ID 输入框。选择「观看」或「控制」后发起连接。被控端设为仅手动确认时，协助端可以留空验证码，由被控端批准连接。
 
-## v0.18.0 更新
+## 会话功能
 
-- 在「设置 → 常规」即时切换简体中文和英文，重启后保留所选语言。
-- 连接表单采用更紧凑的布局。设备 ID 支持直接粘贴，验证码通过眼睛图标显示或隐藏。
-- 统一设备 ID 和邀请内容的解析逻辑，切换目标时清除旧验证码。
+- **访问权限** — 支持临时验证码和自定义验证码，可要求被控端手动确认。观看模式适用于只需查看画面的场景。
+- **画面与连接** — 支持多显示器标签及全部屏幕视图，画质随网络状况自动调整。默认优先尝试 UDP 直连，再尝试 UDP 中继和 TCP 中继。
+- **键鼠、声音与文件** — 支持键鼠操作、剪贴板同步和文件传输。文件接收目录可在设置中更改。远端声音默认关闭，可通过会话工具栏开启。
+- **会话恢复** — 链路中断时保留最后一帧与显示器标签，并自动尝试重连。
+- **客户端设置** — 支持简体中文和英文、深浅主题、最近连接设备及系统代理。
 
-## v0.17.0 更新
+## 自建信令与中继服务
 
-- 绿色在线状态与左上角 RMTDesk 标题同行。设置从左下方打开，版本信息和更新入口集中在「设置 → 关于」。
-- 新会话自动根据网络延迟、丢包和解码负载调节画质。网络持续稳定后逐步恢复画质，切换显示器时保留当前目标码率。
-- 统一宽窄窗口的连接区顺序、设置标题和会话工具栏样式。
+独立服务负责设备注册、连接协商和中继转发。远程会话采用端到端加密，中继转发加密流量。
 
-## v0.16.0 更新
-
-- 主页下方以标签显示最近连接过的设备。点击标签填入设备 ID，点击 × 移除该设备的记录。首次使用时主页保持留空。
-- 设置和关于均可从窗口左下方打开，导航仅显示产品名称。深浅主题统一卡片、输入区与选中状态的颜色。
-
-## v0.15.0 更新
-
-- **默认共享全部屏幕 + 顶部多显示器多页面标签栏**：移除「本机设备」下方冗余的共享屏幕选择框，多显示器主机在自动接通与手动确认场景下均**默认共享全部屏幕**（单屏设备自动回落主屏）；远控会话中存在多块显示器时，窗口顶部自动展现专属浏览器式**多页面标签栏**（`全部屏幕` / `显示器 1 (主)` / `显示器 2` + 分辨率与热插拔刷新），不遮挡远端标题栏，一键丝滑切换。
-- **首页下方新增「最近连接过的设备」快捷连接区**：在远程控制主页面下方新增自适应 1~3 列设备卡片网格，支持星标置顶实时重排、「填入」自动定位至验证码框以及「快捷连接」一键发起会话，显著提升高频远控易用性。
-
-## v0.14.0 更新
-
-- **导航与设置重构**：将「设置」入口固定至左侧导航栏左下角（窄屏置顶右上角），将「关于」完整整合至「设置 → 关于」子页签，支持新版本红点提示联动。
-- **原生矢量图标与视觉升级**：新增 28 枚抗锯齿纯几何矢量图标与专属 RMTDesk 品牌徽章（`icons.rs`），全面覆盖侧边栏、分段页签、卡片标题徽章、圆角输入框内嵌动作（粘贴/查看/隐藏）、设备搜索与空态插画、文件接收目录卡片及远控悬浮工具栏，在保持高专业度的同时显著提升视觉层次感与各 DPI 清晰度。
-
-## v0.13.0 更新
-
-- 设置和关于入口移至导航底部，版本号显示在关于页。
-- 多显示器会话可从顶部标签切换单个屏幕或全部屏幕。
-- 保留鼠标拖动与按键事件的发送顺序，修复 TCP 中继部分读取和丢帧时的解码恢复。
-
-## v0.12.0 更新
-
-- 首页精简在线状态与接收协助卡。共享开始前的授权界面和会话内保留屏幕切换。
-- 在「设置 → 常规 → 文件接收」选择、打开或恢复接收目录。更改立即用于随后开始的接收，已开始的传输继续写入开始时选定的目录。
-- 「关于」统一使用产品信息、软件更新和开源项目卡片，支持窄窗口与深浅主题。
-- Windows 10/11 使用常规 x64 MSI。Windows 7 SP1 x64 使用单独的兼容包，视频档位最高为 1080p。
-
-## v0.11.0 更新
-
-- 首页分别提供「连接其他设备」与「接受远程协助」入口。紧凑窗口可从顶部直接切换两项任务。对方使用手动确认时可留空验证码，连接失败原因保留在表单中。
-- 粘贴邀请可同时填入设备 ID 与验证码。切换到另一台设备时清除上一台设备的验证码。
-- 「我的设备」支持按备注、设备 ID 或系统搜索。常用设备置顶后立即重新排序，选择设备后可直接输入验证码。
-- 改进键盘焦点、文本对比度与 Windows 辅助功能支持。设置文件采用原子替换，减少写入中断造成的配置损坏。
-
-## 核心特性
-
-1. **全新统一极简视觉系统（Midnight Slate & Cobalt / Porcelain Cloud & Sapphire）**：
-   - 重新设计深浅双色体系与统一层级卡片，移除左下角信令 `IP:端口` 与退出按钮（内置信令默认后台静默常驻，统一由系统托盘右键退出），支持 `460×360` 至 4K 全屏自由缩放与尺寸记忆。
-2. **双层级安全连接策略 + 自定义验证码（设置 / 修改 / 点击查看）+ 观看模式**：
-   - **安全设置**：支持「允许他人远程协助」、主下拉框选择 **连接方式**（`验证码连接`[默认] / `本机手动确认` / `验证码+本机确认`）、次级下拉框选择 **验证码类型**（`同时使用两种验证码`[默认] / `仅使用临时验证码` / `仅使用自定义验证码`），以及「被远程协助时允许文件互传」权限开关。
-   - **自定义验证码**：支持在主页与安全页一键设置、修改与点击查看/隐藏（DPAPI 加密持久化）。
-   - **常规 / 键盘设置与观看模式**：系统级开机自启动（`--minimized` 托盘静默运行）、防止电脑休眠、剪贴板邀请自动识别、功能快捷键与 3 档远控 macOS 按键映射，以及只看不控的**观看模式**。
-   - 采用统一 **Obsidian Emerald（深色）/ Porcelain Teal（浅色）** 设计语言，全面重制圆角聚焦输入框（内嵌「粘贴 / 显示 / 隐藏」操作与 9 位 ID 自动分组）、平滑胶囊开关、分段控制器、层级阴影卡片及状态徽章。
-   - 终端与主窗口支持**任意比例自由拖动缩放并自动记忆尺寸**，具备多断点响应式布局（窄屏 `<720px` 自动切换顶部紧凑导航、`<680px` 自动单列纵排、2K/4K 居中限宽，远控悬浮胶囊同步紧凑自适应）。
-   - 优化渲染管线：**事件驱动帧唤醒**（新解码帧到达即时重绘、静态画面低功耗休眠）+ **无阻塞 UI 锁快照缓存**，大幅降低空闲与远控 CPU/GPU 占用。
-2. **极简 9 位数字设备 ID + 临时/永久自定义验证码**：
-   - 本机设备 ID 简化为易读易记的 **9 位数字**（分组显示如 `482 917 305`，支持点击铭牌一键复制），基于 DPAPI / Keychain 保护的 Ed25519 公钥确定性派生，重启或覆盖升级均保持不变。
-   - 同时支持 **8 位动态临时验证码**（单次连接自动刷新）与 **用户自定义永久验证码**（类固定密码、DPAPI 加密持久化、支持开启无人值守免确认直连，可在主界面一键切换或修改）。
-3. **默认内置信令常驻 + 系统托盘右键完全退出**：
-   - 应用可在后台自动启动内置信令与中继服务。两台电脑连接同一服务后，可通过设备 ID 建立会话。使用 `--server` 指定自建服务地址。
-   - 点击窗口关闭默认隐藏至 **Windows 系统托盘** 保持信令在线，且被控分发器 24/7 在 Tokio 后台响应（无人值守直连无需唤醒窗口，交互确认自动弹窗）；**右键系统托盘图标 →「退出 RMTDesk（停止所有服务）」** 将立即释放所有会话、关闭内置服务端口并完全退出。
-4. **画质档位随网络信号自动调整（Auto ABR）与完整多显示屏支持**：
-   - 默认启用 **「自动（按网速）」** 画质档位：实时结合丢包率、RTT 与帧解码吞吐自动平滑升降码率与分辨率档位（`高清 ↔ 均衡 ↔ 流畅`），并支持多屏可视化拓扑切换与全景联合视图。
-5. **设置 / 关于 / 原生 WinHTTP 在线升级 + 零依赖 MSI**：
-   - Windows 客户端使用 WinHTTP 在「关于」页检查更新。应用验证 MSI 的 SHA-256 后提供覆盖安装入口。
-6. **硬件加速视频管线 + 实时音频 + 加密文件传输**：
-   - **Async Hardware H.264 MFT**（优先 NVENC / QSV / AMF，含 SSE2 SIMD 色彩转换）+ **WASAPI 48kHz 立体声音频**（4:1 IMA-ADPCM + DTX）+ **三层链路（UDP P2P → UDP 中继 → TCP 中继）**、60 秒无感断线重连、端到端加密（Ed25519 + X25519 + ChaCha20-Poly1305）与 SHA-256 拖拽文件传输。
-
----
-
-## 快速构建、基准测试与使用
-
-### 环境要求
-- **Windows**：Rust 稳定版（`x86_64-pc-windows-msvc`）+ MSVC Build Tools + Windows 10/11 SDK
-- **macOS**：Rust 稳定版 + Xcode Command Line Tools
-
-### 获取源码与编译测试（Windows PowerShell）
+在安装目录或构建产物目录运行 `rmtdesk-server.exe`。以下示例使用 TCP 和 UDP `21116` 端口，并用共享令牌限制设备注册。将示例值替换为部署使用的地址和令牌。
 
 ```powershell
+# 在服务端运行
+.\rmtdesk-server.exe --tcp-bind 0.0.0.0:21116 --udp-bind 0.0.0.0:21116 --token "<部署令牌>"
+
+# 在两台客户端分别运行
+& "$env:LOCALAPPDATA\RMTDesk\rmtdesk-client.exe" --server rmt.example.com:21116 --token "<部署令牌>"
+```
+
+在服务所在主机的防火墙中放行对应端口。部署令牌用于连接服务，远程会话仍使用被控端配置的验证码或本机确认。「设置 → 网络」选择「系统代理」时，HTTP 代理需要允许向服务器端口建立 CONNECT 隧道。
+
+## 从源码构建
+
+```sh
 git clone https://github.com/yarnway/rmtdesk.git
 cd rmtdesk
+```
 
-# 1. 运行全链路自动化测试（9位ID + 永久验证码 + Auto ABR + NVENC H.264 + WASAPI + 文件传输 + 无感重连 + 三层链路）
-.\scripts\test-e2e.ps1
+### Windows
 
-# 2. 编译 Release 原生二进制并打包零依赖 x64 MSI 安装包到 dist/
+需要 Rust 稳定版、MSVC C++ Build Tools 和 Windows SDK。在仓库根目录用 PowerShell 执行以下命令，构建产物位于 `dist/`。
+
+```powershell
+cargo test --locked --workspace
 .\scripts\build-native.ps1
+```
 
-# 3. 运行本机硬件编解码、WASAPI、P2P 文件传输与无感重连实机基准测试
-.\dist\rmtdesk-client.exe --self-test-benchmark | Out-String
+Windows 7 SP1 兼容包使用单独的 Rust 目标 `x86_64-win7-windows-msvc`，需要 nightly 工具链及 `rust-src`。
 
-# 4. 在干净环境验证 Windows MSI 安装、覆盖升级、设备 ID 保留、防降级和卸载
-.\scripts\test-installer.ps1 -PreviousMsi <old.msi> -CurrentMsi .\dist\RMTDesk-1.0.0-x64.msi
-
-# 5. 构建 Windows 7 SP1 兼容包
+```powershell
 rustup toolchain install nightly --profile minimal --component rust-src
 .\scripts\build-native.ps1 -Windows7
 ```
 
-兼容包位于 `dist/RMTDesk-1.0.0-win7-x64.msi`，以 Rust 的 `x86_64-win7-windows-msvc` 目标构建。Windows 7 SP1 需要可用的 OpenGL 显示驱动和 Media Foundation（N/KN 版本需安装 Media Feature Pack）。在线检查更新还需要系统支持 TLS 1.2 和当前根证书。Windows 7 SP1 真机验证待完成。
+### macOS
 
-### 使用方式
+源码包含 macOS 客户端及原生硬件抽象层。安装 Rust 稳定版和 Xcode Command Line Tools 后，可以用以下命令构建客户端。
 
-1. **局域网连接**：
-   - 在第一台电脑打开 RMTDesk。默认启动的内置服务使用 TCP 和 UDP 端口 `21116`。
-   - 在另一台电脑退出正在运行的 RMTDesk，然后用 PowerShell 启动客户端。把示例地址替换为第一台电脑的局域网地址。
-     ```powershell
-     & "$env:LOCALAPPDATA\RMTDesk\rmtdesk-client.exe" --server 192.168.1.100:21116
-     ```
-   - 等两端显示「在线」，用 **9 位设备 ID 和验证码** 发起连接。自定义安装目录时，请使用该目录里的客户端路径。
-2. **自定义永久验证码**：
-   - 在「接受远程协助」或「设置 → 安全」中设置 6–32 位自定义验证码。是否需要本机确认由「连接方式」决定。
-3. **公网部署独立信令与中继服务（可选）**：
-   ```powershell
-   .\dist\rmtdesk-server.exe --tcp-bind 0.0.0.0:21116 --udp-bind 0.0.0.0:21116 --token your-secret
-   ```
-   放行服务器 TCP `21116` 与 UDP `21116` 端口即可。
-4. **单机双开本地调试**：
-   ```powershell
-   Start-Process .\dist\rmtdesk-client.exe -ArgumentList '--data-dir .\tmp-host --allow-multiple'
-   Start-Process .\dist\rmtdesk-client.exe -ArgumentList '--server 127.0.0.1:21116 --data-dir .\tmp-viewer --allow-multiple'
-   ```
+```sh
+cargo build --locked --release -p rmtdesk-client
+```
 
----
+### 测试
 
-## 开源协议
+v1.0.0 通过 52 项工作区自动测试，并在 Windows 11 验证了覆盖升级、设备 ID 保留、防降级和中继断线恢复。可运行客户端自带的本机基准测试，检查硬件编解码、音频、文件传输和重连。
 
-本项目基于 [MIT License](LICENSE) 开源。
+```powershell
+.\dist\rmtdesk-client.exe --self-test-benchmark | Out-String
+```
+
+安装包生命周期验证见 [安装包测试脚本](scripts/test-installer.ps1)，版本验收记录见 [v1.0.0 发布说明](https://github.com/yarnway/rmtdesk/releases/tag/v1.0.0)。
+
+## 源码结构
+
+| 模块 | 职责 |
+| --- | --- |
+| [`rmtdesk-client`](crates/rmtdesk-client) | 桌面界面、客户端配置、会话交互和更新 |
+| [`rmtdesk-net`](crates/rmtdesk-net) | 连接协商、传输、远程会话和文件传输 |
+| [`rmtdesk-proto`](crates/rmtdesk-proto) | 通信协议、设备身份、验证码和会话加密 |
+| [`rmtdesk-server`](crates/rmtdesk-server) | 信令、UDP 端点探测和 TCP/UDP 中继 |
+| [`rmtdesk-ffi`](crates/rmtdesk-ffi) 与 [`hal`](hal) | Rust 接口及 Windows C11、macOS Objective-C 原生实现 |
+
+版本记录见 [GitHub Releases](https://github.com/yarnway/rmtdesk/releases) 和 [历史标签](https://github.com/yarnway/rmtdesk/tags)。1.0 之前的更新摘要可查阅 [旧版更新记录](https://github.com/yarnway/rmtdesk/blob/v1.0.0/README.md)。
+
+## 开源许可
+
+RMTDesk 使用 [MIT License](LICENSE)。
