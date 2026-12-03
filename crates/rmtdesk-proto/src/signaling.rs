@@ -172,7 +172,7 @@ pub fn decode_udp_probe(buf: &[u8]) -> Option<UdpProbePacket> {
     if buf.len() <= 4 || &buf[..4] != UDP_PROBE_MAGIC {
         return None;
     }
-    bincode::deserialize(&buf[4..]).ok()
+    crate::deserialize_bounded(&buf[4..], 256).ok()
 }
 
 pub fn wrap_udp_relay(session_id: u64, is_host: bool, payload: &[u8]) -> Vec<u8> {

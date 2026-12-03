@@ -2559,7 +2559,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rmtdesk-client"
-version = "0.15.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "eframe",
@@ -2570,6 +2570,7 @@ dependencies = [
  "rmtdesk-server",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tracing",
@@ -2578,7 +2579,7 @@ dependencies = [
 
 [[package]]
 name = "rmtdesk-ffi"
-version = "0.15.0"
+version = "1.0.0"
 dependencies = [
  "cc",
  "rmtdesk-proto",
@@ -2587,7 +2588,7 @@ dependencies = [
 
 [[package]]
 name = "rmtdesk-net"
-version = "0.15.0"
+version = "1.0.0"
 dependencies = [
  "bincode",
  "rand",
@@ -2606,7 +2607,7 @@ dependencies = [
 
 [[package]]
 name = "rmtdesk-proto"
-version = "0.15.0"
+version = "1.0.0"
 dependencies = [
  "bincode",
  "chacha20poly1305",
@@ -2622,12 +2623,14 @@ dependencies = [
 
 [[package]]
 name = "rmtdesk-server"
-version = "0.15.0"
+version = "1.0.0"
 dependencies = [
  "bincode",
  "clap",
  "rmtdesk-proto",
  "serde",
+ "sha2",
+ "subtle",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -1,5 +1,6 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Carbon/Carbon.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "rmtdesk_hal.h"
@@ -62,9 +63,9 @@ static int vk_to_mac_keycode(uint16_t vk) {
 }
 
 static CGPoint map_point(const RmtdeskInputState* st, float nx, float ny) {
-    if (nx < 0.0f) nx = 0.0f;
+    if (!isfinite(nx) || nx < 0.0f) nx = 0.0f;
     if (nx > 1.0f) nx = 1.0f;
-    if (ny < 0.0f) ny = 0.0f;
+    if (!isfinite(ny) || ny < 0.0f) ny = 0.0f;
     if (ny > 1.0f) ny = 1.0f;
     return CGPointMake(
         (CGFloat)st->mon_left + (CGFloat)nx * (CGFloat)st->mon_width,

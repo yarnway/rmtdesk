@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
+#import <CFNetwork/CFNetwork.h>
 #import <Security/Security.h>
 #include <sys/file.h>
 #include <fcntl.h>
@@ -102,18 +103,58 @@ void rmtdesk_tray_set_tooltip(RmtdeskTray* tray, const char* tooltip_utf8) {
     (void)tooltip_utf8;
 }
 
+void rmtdesk_tray_set_menu_labels(RmtdeskTray* tray, const char* open, const char* copy_id, const char* quit) {
+    (void)tray;
+    (void)open;
+    (void)copy_id;
+    (void)quit;
+}
+
 void rmtdesk_tray_destroy(RmtdeskTray* tray) {
     (void)tray;
+}
+
+int32_t rmtdesk_system_http_proxy(const char* url_utf8, char** out_proxy) {
+    if (!url_utf8 || !out_proxy) return RMTDESK_ERR_INVALID_ARG;
+    *out_proxy = NULL;
+    @autoreleasepool {
+        NSURL* url = [NSURL URLWithString:[NSString stringWithUTF8String:url_utf8]];
+        if (!url) return RMTDESK_ERR_INVALID_ARG;
+        NSDictionary* settings = CFBridgingRelease(CFNetworkCopySystemProxySettings());
+        if (!settings) return RMTDESK_OK;
+        NSArray* proxies = CFBridgingRelease(CFNetworkCopyProxiesForURL(
+            (__bridge CFURLRef)url, (__bridge CFDictionaryRef)settings));
+        NSDictionary* proxy = proxies.firstObject;
+        NSString* type = proxy[(__bridge NSString*)kCFProxyTypeKey];
+        if (!type || [type isEqualToString:(__bridge NSString*)kCFProxyTypeNone]) {
+            return RMTDESK_OK;
+        }
+        if (![type isEqualToString:(__bridge NSString*)kCFProxyTypeHTTP] &&
+            ![type isEqualToString:(__bridge NSString*)kCFProxyTypeHTTPS]) {
+            return RMTDESK_ERR_PLATFORM;
+        }
+        NSString* host = proxy[(__bridge NSString*)kCFProxyHostNameKey];
+        NSNumber* port = proxy[(__bridge NSString*)kCFProxyPortNumberKey];
+        if (host.length == 0 || !port) return RMTDESK_ERR_PLATFORM;
+        if ([host containsString:@":"] && ![host hasPrefix:@"["]) {
+            host = [NSString stringWithFormat:@"[%@]", host];
+        }
+        NSString* address = [NSString stringWithFormat:@"%@:%@", host, port];
+        *out_proxy = strdup(address.UTF8String);
+        return *out_proxy ? RMTDESK_OK : RMTDESK_ERR_OOM;
+    }
 }
 
 int32_t rmtdesk_http_get_utf8(
     const char* url_utf8,
     const char* user_agent_utf8,
+    int32_t use_system_proxy,
     char** out_body,
     uint32_t* out_len
 ) {
     (void)url_utf8;
     (void)user_agent_utf8;
+    (void)use_system_proxy;
     (void)out_body;
     (void)out_len;
     return RMTDESK_ERR_PLATFORM;
@@ -122,12 +163,14 @@ int32_t rmtdesk_http_get_utf8(
 int32_t rmtdesk_http_download_file(
     const char* url_utf8,
     const char* user_agent_utf8,
+    int32_t use_system_proxy,
     const char* dest_path_utf8,
     RmtdeskDownloadProgressCb progress_cb,
     void* user_data
 ) {
     (void)url_utf8;
     (void)user_agent_utf8;
+    (void)use_system_proxy;
     (void)dest_path_utf8;
     (void)progress_cb;
     (void)user_data;
@@ -162,7 +205,6 @@ int32_t rmtdesk_pick_folder_utf8(const char* initial_path, char* out_path, uint3
     if (!out_path || cap == 0) return RMTDESK_ERR_INVALID_ARG;
     @autoreleasepool {
         NSOpenPanel* panel = [NSOpenPanel openPanel];
-        panel.title = @"选择文件接收目录";
         panel.canChooseFiles = NO;
         panel.canChooseDirectories = YES;
         panel.allowsMultipleSelection = NO;

@@ -17,12 +17,16 @@
 
 struct RmtdeskTray {
     HANDLE thread;
+    DWORD thread_id;
     HANDLE ready_event;
     HWND hwnd;
     HICON hicon;
     RmtdeskTrayCallback cb;
     void* user_data;
     wchar_t tooltip[128];
+    wchar_t menu_open[64];
+    wchar_t menu_copy_id[64];
+    wchar_t menu_quit[64];
     CRITICAL_SECTION lock;
 };
 
@@ -83,10 +87,12 @@ static HICON create_hicon_from_rgba(const uint8_t* rgba, uint32_t size) {
 static void show_tray_context_menu(RmtdeskTray* tray) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    AppendMenuW(menu, MF_STRING, ID_MENU_OPEN, L"打开 RMTDesk 主界面");
-    AppendMenuW(menu, MF_STRING, ID_MENU_COPY_ID, L"复制本机设备 ID");
+    EnterCriticalSection(&tray->lock);
+    AppendMenuW(menu, MF_STRING, ID_MENU_OPEN, tray->menu_open[0] ? tray->menu_open : L"打开 RMTDesk");
+    AppendMenuW(menu, MF_STRING, ID_MENU_COPY_ID, tray->menu_copy_id[0] ? tray->menu_copy_id : L"复制设备 ID");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, ID_MENU_EXIT, L"退出 RMTDesk（停止所有服务）");
+    AppendMenuW(menu, MF_STRING, ID_MENU_EXIT, tray->menu_quit[0] ? tray->menu_quit : L"退出 RMTDesk");
+    LeaveCriticalSection(&tray->lock);
     SetMenuDefaultItem(menu, ID_MENU_OPEN, FALSE);
 
     POINT pt;
@@ -238,18 +244,32 @@ RmtdeskTray* rmtdesk_tray_create(
     }
 
     tray->ready_event = CreateEventW(NULL, TRUE, FALSE, NULL);
-    tray->thread = CreateThread(NULL, 0, tray_thread_proc, tray, 0, NULL);
+    if (!tray->ready_event) {
+        if (tray->hicon) DestroyIcon(tray->hicon);
+        DeleteCriticalSection(&tray->lock);
+        free(tray);
+        return NULL;
+    }
+    tray->thread = CreateThread(NULL, 0, tray_thread_proc, tray, 0, &tray->thread_id);
     if (!tray->thread) {
-        if (tray->ready_event) CloseHandle(tray->ready_event);
+        CloseHandle(tray->ready_event);
         if (tray->hicon) DestroyIcon(tray->hicon);
         DeleteCriticalSection(&tray->lock);
         free(tray);
         return NULL;
     }
 
-    WaitForSingleObject(tray->ready_event, 2000);
+    HANDLE wait_handles[2] = { tray->ready_event, tray->thread };
+    DWORD wait_rc = WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE);
     CloseHandle(tray->ready_event);
     tray->ready_event = NULL;
+    if (wait_rc == WAIT_OBJECT_0 + 1) {
+        CloseHandle(tray->thread);
+        if (tray->hicon) DestroyIcon(tray->hicon);
+        DeleteCriticalSection(&tray->lock);
+        free(tray);
+        return NULL;
+    }
     return tray;
 }
 
@@ -261,13 +281,31 @@ void rmtdesk_tray_set_tooltip(RmtdeskTray* tray, const char* tooltip_utf8) {
     PostMessageW(tray->hwnd, WM_RMTDESK_SET_TIP, 0, 0);
 }
 
+void rmtdesk_tray_set_menu_labels(RmtdeskTray* tray, const char* open, const char* copy_id, const char* quit) {
+    if (!tray || !open || !copy_id || !quit) return;
+
+    wchar_t labels[3][64];
+    if (!MultiByteToWideChar(CP_UTF8, 0, open, -1, labels[0], 64)
+        || !MultiByteToWideChar(CP_UTF8, 0, copy_id, -1, labels[1], 64)
+        || !MultiByteToWideChar(CP_UTF8, 0, quit, -1, labels[2], 64)) return;
+
+    EnterCriticalSection(&tray->lock);
+    wcscpy_s(tray->menu_open, 64, labels[0]);
+    wcscpy_s(tray->menu_copy_id, 64, labels[1]);
+    wcscpy_s(tray->menu_quit, 64, labels[2]);
+    LeaveCriticalSection(&tray->lock);
+}
+
 void rmtdesk_tray_destroy(RmtdeskTray* tray) {
     if (!tray) return;
     if (tray->hwnd) {
+        PostMessageW(tray->hwnd, WM_CANCELMODE, 0, 0);
         PostMessageW(tray->hwnd, WM_RMTDESK_QUIT_TRAY, 0, 0);
     }
     if (tray->thread) {
-        WaitForSingleObject(tray->thread, 2000);
+        if (GetCurrentThreadId() != tray->thread_id) {
+            WaitForSingleObject(tray->thread, INFINITE);
+        }
         CloseHandle(tray->thread);
     }
     if (tray->hicon) DestroyIcon(tray->hicon);

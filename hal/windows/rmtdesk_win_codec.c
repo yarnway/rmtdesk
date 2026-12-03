@@ -44,6 +44,7 @@ static const GUID LOCAL_IID_ICodecAPI = {0x901db4c7, 0x31ce, 0x41a2, {0x85, 0xdc
 static const GUID LOCAL_IID_IMFTransform = {0xbf94c121, 0x5b05, 0x4e6f, {0x80, 0x00, 0xba, 0x59, 0x89, 0x61, 0x41, 0x4d}};
 static const GUID LOCAL_IID_IMFMediaEventGenerator = {0x2cd0bd52, 0xbcd5, 0x4b89, {0xb6, 0x2c, 0xea, 0xdc, 0x0c, 0x03, 0x1e, 0x7d}};
 static const GUID LOCAL_IID_IMF2DBuffer = {0x7dc9d5f9, 0x9ed9, 0x44ec, {0x9b, 0xbf, 0x06, 0x00, 0xbb, 0x58, 0x9f, 0xbb}};
+static const GUID LOCAL_IID_IMFShutdown = {0x97ec2ea4, 0x0d21, 0x49b0, {0x9d, 0x20, 0x4a, 0x25, 0x21, 0x72, 0x21, 0x1e}};
 static const GUID LOCAL_CODECAPI_AVLowLatencyMode = {0x9c27891a, 0xed7a, 0x40e1, {0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}};
 static const GUID LOCAL_CODECAPI_AVEncCommonRateControlMode = {0x1c0608e9, 0x370c, 0x4710, {0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc8, 0xfa, 0x07}};
 static const GUID LOCAL_CODECAPI_AVEncCommonMeanBitRate = {0xf7222374, 0x2144, 0x4815, {0xb5, 0x50, 0xa3, 0x7f, 0x8e, 0x12, 0xee, 0x52}};
@@ -52,24 +53,42 @@ static const GUID LOCAL_CODECAPI_AVEncVideoForceKeyFrame = {0x398c1b98, 0x8353, 
 static const GUID LOCAL_CODECAPI_AVEncCommonQualityVsSpeed = {0x98332df8, 0x03cd, 0x476b, {0x89, 0xfa, 0x3f, 0x9e, 0x44, 0x2d, 0xec, 0x9f}};
 static const GUID LOCAL_CODECAPI_AVEncH264CABACEnable = {0xee6cad62, 0xd305, 0x4248, {0xa5, 0x0e, 0xe1, 0xb2, 0x55, 0xf7, 0xca, 0xf8}};
 
-static volatile LONG g_media_ref = 0;
+static SRWLOCK g_media_lock = SRWLOCK_INIT;
+static LONG g_media_ref = 0;
 
 static int32_t rmtdesk_media_init(void) {
     /* COM initialization is per-thread on Windows; always initialize on calling thread. */
     (void)CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (InterlockedIncrement(&g_media_ref) == 1) {
+    AcquireSRWLockExclusive(&g_media_lock);
+    if (g_media_ref == 0) {
         if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET))) {
-            InterlockedDecrement(&g_media_ref);
+            ReleaseSRWLockExclusive(&g_media_lock);
             return RMTDESK_ERR_CODEC;
         }
     }
+    g_media_ref++;
+    ReleaseSRWLockExclusive(&g_media_lock);
     return RMTDESK_OK;
 }
 
 static void rmtdesk_media_shutdown(void) {
-    LONG v = InterlockedDecrement(&g_media_ref);
-    if (v == 0) MFShutdown();
-    else if (v < 0) InterlockedExchange(&g_media_ref, 0);
+    AcquireSRWLockExclusive(&g_media_lock);
+    if (g_media_ref > 0) {
+        g_media_ref--;
+        if (g_media_ref == 0) {
+            MFShutdown();
+        }
+    }
+    ReleaseSRWLockExclusive(&g_media_lock);
+}
+
+static void shutdown_mft_if_hw(IMFTransform* mft) {
+    if (!mft) return;
+    IMFShutdown* shut = NULL;
+    if (SUCCEEDED(IMFTransform_QueryInterface(mft, &LOCAL_IID_IMFShutdown, (void**)&shut)) && shut) {
+        IMFShutdown_Shutdown(shut);
+        IMFShutdown_Release(shut);
+    }
 }
 
 static inline uint64_t pack_u32_pair(uint32_t hi, uint32_t lo) {
@@ -410,9 +429,16 @@ static void set_codec_bool(ICodecAPI* api, const GUID* prop, BOOL val) {
 }
 
 static int ensure_out_cap(uint8_t** buf, size_t* cap, size_t needed) {
+    if (needed == 0 || needed > (256u * 1024u * 1024u)) return RMTDESK_ERR_OOM;
     if (needed <= *cap) return RMTDESK_OK;
     size_t next = (*cap == 0) ? 65536 : *cap;
-    while (next < needed) next *= 2;
+    while (next < needed) {
+        if (next > SIZE_MAX / 2) {
+            next = needed;
+            break;
+        }
+        next *= 2;
+    }
     uint8_t* p = (uint8_t*)realloc(*buf, next);
     if (!p) return RMTDESK_ERR_OOM;
     *buf = p;
@@ -523,7 +549,7 @@ static int configure_encoder_mft(RmtdeskH264Encoder* enc, IMFTransform* mft, int
 }
 
 RmtdeskH264Encoder* rmtdesk_h264_encoder_create(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_bps) {
-    if (width < 64 || height < 64 || fps == 0 || bitrate_bps == 0) return NULL;
+    if (width < 64 || height < 64 || width > 8192 || height > 8192 || fps == 0 || bitrate_bps == 0) return NULL;
     if (rmtdesk_media_init() != RMTDESK_OK) return NULL;
 
     width &= ~1u;
@@ -554,13 +580,19 @@ RmtdeskH264Encoder* rmtdesk_h264_encoder_create(uint32_t width, uint32_t height,
                 UINT32 wlen = 0;
                 char utf8_name[96] = "Hardware H.264 MFT";
                 if (SUCCEEDED(IMFActivate_GetString(activates[i], &LOCAL_MFT_FRIENDLY_NAME_Attribute, wname, 95, &wlen))) {
-                    WideCharToMultiByte(CP_UTF8, 0, wname, -1, utf8_name, sizeof(utf8_name), NULL, NULL);
+                    int converted = WideCharToMultiByte(CP_UTF8, 0, wname, -1, utf8_name, sizeof(utf8_name), NULL, NULL);
+                    if (converted <= 0) {
+                        snprintf(utf8_name, sizeof(utf8_name), "Hardware H.264 MFT");
+                    } else {
+                        utf8_name[sizeof(utf8_name) - 1] = '\0';
+                    }
                 }
                 IMFTransform* mft = NULL;
                 if (SUCCEEDED(IMFActivate_ActivateObject(activates[i], &LOCAL_IID_IMFTransform, (void**)&mft)) && mft) {
                     if (configure_encoder_mft(enc, mft, 1) == RMTDESK_OK) {
                         snprintf(enc->friendly_name, sizeof(enc->friendly_name), "%s", utf8_name);
                     } else {
+                        shutdown_mft_if_hw(mft);
                         IMFTransform_Release(mft);
                         IMFActivate_ShutdownObject(activates[i]);
                     }
@@ -592,6 +624,7 @@ void rmtdesk_h264_encoder_destroy(RmtdeskH264Encoder* enc) {
     if (!enc) return;
     if (enc->mft) {
         IMFTransform_ProcessMessage(enc->mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+        if (enc->is_hardware) shutdown_mft_if_hw(enc->mft);
         IMFTransform_Release(enc->mft);
     }
     if (enc->ev_gen) IMFMediaEventGenerator_Release(enc->ev_gen);
@@ -734,6 +767,8 @@ int32_t rmtdesk_h264_encoder_encode_bgra(
     uint8_t** out_data, uint32_t* out_len, int32_t* out_is_keyframe
 ) {
     if (!enc || !bgra || !out_data || !out_len || !out_is_keyframe) return RMTDESK_ERR_INVALID_ARG;
+    if (src_width == 0 || src_height == 0 || src_width > 8192 || src_height > 8192) return RMTDESK_ERR_INVALID_ARG;
+    if ((uint64_t)src_stride < (uint64_t)src_width * 4u) return RMTDESK_ERR_INVALID_ARG;
 
     bgra_to_nv12(bgra, src_width, src_height, src_stride, enc->nv12_buf, enc->width, enc->height);
 
@@ -764,7 +799,7 @@ int32_t rmtdesk_h264_encoder_encode_bgra(
 
     if (enc->is_async && enc->ev_gen) {
         /* Pump async hardware MFT events until ready for input */
-        while (enc->pending_need_input <= 0) {
+        for (int wait_iter = 0; wait_iter < 256 && enc->pending_need_input <= 0; wait_iter++) {
             IMFMediaEvent* ev = NULL;
             HRESULT ehr = IMFMediaEventGenerator_GetEvent(enc->ev_gen, 0, &ev);
             if (FAILED(ehr) || !ev) {
@@ -777,11 +812,19 @@ int32_t rmtdesk_h264_encoder_encode_bgra(
             if (et == METransformNeedInput) {
                 enc->pending_need_input++;
             } else if (et == METransformHaveOutput) {
-                pull_one_encoder_output(enc, &is_key);
+                int prc = pull_one_encoder_output(enc, &is_key);
+                if (prc != RMTDESK_OK && prc != RMTDESK_ERR_NEED_MORE) {
+                    IMFSample_Release(in_sample);
+                    return prc;
+                }
             } else if (et == MEError) {
                 IMFSample_Release(in_sample);
                 return RMTDESK_ERR_CODEC;
             }
+        }
+        if (enc->pending_need_input <= 0) {
+            IMFSample_Release(in_sample);
+            return RMTDESK_ERR_CODEC;
         }
 
         if (force_keyframe) rmtdesk_h264_encoder_force_keyframe(enc);
@@ -800,7 +843,8 @@ int32_t rmtdesk_h264_encoder_encode_bgra(
                 IMFMediaEvent_GetType(ev, &et);
                 IMFMediaEvent_Release(ev);
                 if (et == METransformHaveOutput) {
-                    pull_one_encoder_output(enc, &is_key);
+                    int prc = pull_one_encoder_output(enc, &is_key);
+                    if (prc != RMTDESK_OK && prc != RMTDESK_ERR_NEED_MORE) return prc;
                     if (enc->out_len > 0) break;
                 } else if (et == METransformNeedInput) {
                     enc->pending_need_input++;
@@ -987,6 +1031,7 @@ int32_t rmtdesk_h264_decoder_decode_rgba(
     if (FAILED(hr) && hr != MF_E_NOTACCEPTING) return RMTDESK_ERR_CODEC;
 
     int got_frame = 0;
+    int stream_changes = 0;
     for (;;) {
         MFT_OUTPUT_DATA_BUFFER odb;
         ZeroMemory(&odb, sizeof(odb));
@@ -996,7 +1041,10 @@ int32_t rmtdesk_h264_decoder_decode_rgba(
             MFT_OUTPUT_STREAM_INFO osi;
             ZeroMemory(&osi, sizeof(osi));
             IMFTransform_GetOutputStreamInfo(dec->mft, 0, &osi);
-            DWORD sz = osi.cbSize > 0 ? osi.cbSize : (DWORD)(dec->coded_width * dec->coded_height * 3 / 2);
+            uint64_t fallback_sz = ((uint64_t)dec->coded_width * (uint64_t)dec->coded_height * 3u) / 2u;
+            DWORD sz = osi.cbSize > 0
+                ? osi.cbSize
+                : (fallback_sz <= UINT32_MAX ? (DWORD)fallback_sz : (DWORD)(1920u * 1088u * 3u / 2u));
             if (sz < 65536) sz = 1920 * 1088 * 3 / 2;
             IMFMediaBuffer* obuf = NULL;
             if (SUCCEEDED(MFCreateSample(&allocated_sample)) &&
@@ -1016,6 +1064,7 @@ int32_t rmtdesk_h264_decoder_decode_rgba(
 
         if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
             if (allocated_sample) IMFSample_Release(allocated_sample);
+            if (++stream_changes > 8) return RMTDESK_ERR_CODEC;
             if (configure_decoder_output_nv12(dec) != RMTDESK_OK) return RMTDESK_ERR_CODEC;
             continue;
         }
@@ -1033,18 +1082,22 @@ int32_t rmtdesk_h264_decoder_decode_rgba(
             if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(odb.pSample, &buf)) && buf) {
                 uint32_t disp_w = dec->display_width > 0 ? dec->display_width : dec->coded_width;
                 uint32_t disp_h = dec->display_height > 0 ? dec->display_height : dec->coded_height;
-                if (disp_w > 0 && disp_h > 0) {
+                uint32_t aligned_w = (disp_w + 1u) & ~1u;
+                if (disp_w > 0 && disp_h > 0 && disp_w <= 8192 && disp_h <= 8192 &&
+                    dec->coded_height > 0 && disp_h <= dec->coded_height) {
                     size_t needed = (size_t)disp_w * (size_t)disp_h * 4;
                     if (ensure_out_cap(&dec->rgba_buf, &dec->rgba_cap, needed) == RMTDESK_OK) {
                         IMF2DBuffer* buf2d = NULL;
                         if (SUCCEEDED(IMFMediaBuffer_QueryInterface(buf, &LOCAL_IID_IMF2DBuffer, (void**)&buf2d)) && buf2d) {
                             BYTE* scan0 = NULL;
                             LONG pitch = 0;
-                            if (SUCCEEDED(IMF2DBuffer_Lock2D(buf2d, &scan0, &pitch)) && scan0 && pitch > 0) {
-                                const uint8_t* uv = scan0 + (size_t)pitch * dec->coded_height;
-                                nv12_to_rgba(scan0, (uint32_t)pitch, uv, (uint32_t)pitch, dec->rgba_buf, disp_w, disp_h);
+                            if (SUCCEEDED(IMF2DBuffer_Lock2D(buf2d, &scan0, &pitch))) {
+                                if (scan0 && pitch > 0 && (uint32_t)pitch >= aligned_w) {
+                                    const uint8_t* uv = scan0 + (size_t)pitch * dec->coded_height;
+                                    nv12_to_rgba(scan0, (uint32_t)pitch, uv, (uint32_t)pitch, dec->rgba_buf, disp_w, disp_h);
+                                    got_frame = 1;
+                                }
                                 IMF2DBuffer_Unlock2D(buf2d);
-                                got_frame = 1;
                             }
                             IMF2DBuffer_Release(buf2d);
                         } else {
@@ -1053,7 +1106,10 @@ int32_t rmtdesk_h264_decoder_decode_rgba(
                             if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &ptr, NULL, &cur_len)) && ptr) {
                                 uint32_t stride = dec->default_stride > 0 ? (uint32_t)dec->default_stride : dec->coded_width;
                                 size_t uv_off = (size_t)stride * dec->coded_height;
-                                if (uv_off + (size_t)stride * (disp_h / 2) <= cur_len) {
+                                size_t uv_rows = ((size_t)disp_h + 1u) / 2u;
+                                if (stride >= aligned_w &&
+                                    uv_off <= (size_t)cur_len &&
+                                    (size_t)stride * uv_rows <= (size_t)cur_len - uv_off) {
                                     nv12_to_rgba(ptr, stride, ptr + uv_off, stride, dec->rgba_buf, disp_w, disp_h);
                                     got_frame = 1;
                                 }

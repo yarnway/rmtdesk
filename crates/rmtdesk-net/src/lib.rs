@@ -1,10 +1,14 @@
 pub mod abr;
 pub mod fec;
 pub mod file_transfer;
+mod heartbeat;
+pub mod proxy;
 pub mod session_mgr;
 pub mod signaling_client;
+mod tcp_framing;
 pub mod transport;
 pub mod udp_channel;
+mod viewer_media;
 
 use thiserror::Error;
 use rmtdesk_ffi::FfiError;

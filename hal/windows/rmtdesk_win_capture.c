@@ -20,6 +20,7 @@ struct RmtdeskCapturer {
     uint32_t height;
     int32_t backend;
     int32_t has_first_frame;
+    uint32_t dxgi_retry_countdown;
 
     ID3D11Device* device;
     ID3D11DeviceContext* ctx;
@@ -61,10 +62,11 @@ static void release_buffers(RmtdeskCapturer* cap) {
     free(cap->raw_bgra);
     cap->raw_bgra = NULL;
     cap->raw_size = 0;
+    cap->has_first_frame = 0;
 }
 
 static int ensure_buffers(RmtdeskCapturer* cap, uint32_t w, uint32_t h) {
-    if (w == 0 || h == 0) return RMTDESK_ERR_INVALID_ARG;
+    if (w == 0 || h == 0 || (size_t)w > (SIZE_MAX / 4u) / (size_t)h) return RMTDESK_ERR_INVALID_ARG;
     size_t needed = (size_t)w * (size_t)h * 4;
     if (cap->dib_bgra && cap->raw_bgra && cap->width == w && cap->height == h && cap->raw_size == needed) {
         return RMTDESK_OK;
@@ -193,7 +195,7 @@ static int init_dxgi(RmtdeskCapturer* cap) {
         );
     }
     IDXGIAdapter1_Release(chosen_adapter);
-    if (FAILED(hr) || !cap->device) {
+    if (FAILED(hr) || !cap->device || !cap->ctx) {
         IDXGIOutput_Release(chosen_output);
         release_dxgi(cap);
         return RMTDESK_ERR_PLATFORM;
@@ -213,10 +215,14 @@ static int init_dxgi(RmtdeskCapturer* cap) {
     if (phys_w > 0 && phys_h > 0) {
         cap->mon_left = chosen_desc.DesktopCoordinates.left;
         cap->mon_top = chosen_desc.DesktopCoordinates.top;
-        ensure_buffers(cap, phys_w, phys_h);
+        if (ensure_buffers(cap, phys_w, phys_h) != RMTDESK_OK) {
+            release_dxgi(cap);
+            return RMTDESK_ERR_PLATFORM;
+        }
     }
 
     cap->backend = RMTDESK_CAP_DXGI;
+    cap->dxgi_retry_countdown = 0;
     return RMTDESK_OK;
 }
 
@@ -347,6 +353,7 @@ void rmtdesk_capture_dimensions(const RmtdeskCapturer* cap, uint32_t* width, uin
 int32_t rmtdesk_capture_frame(
     RmtdeskCapturer* cap,
     uint32_t timeout_ms,
+    int32_t refresh_if_idle,
     uint8_t** out_bgra,
     uint32_t* out_width,
     uint32_t* out_height,
@@ -374,10 +381,11 @@ int32_t rmtdesk_capture_frame(
             CURSORINFO ci;
             ZeroMemory(&ci, sizeof(ci));
             ci.cbSize = sizeof(ci);
-            if (cap->has_first_frame && GetCursorInfo(&ci) &&
+            BOOL cursor_changed = GetCursorInfo(&ci) &&
                 (ci.ptScreenPos.x != cap->last_cursor_pos.x ||
                  ci.ptScreenPos.y != cap->last_cursor_pos.y ||
-                 ci.hCursor != cap->last_cursor_handle)) {
+                 ci.hCursor != cap->last_cursor_handle);
+            if (cap->has_first_frame && (refresh_if_idle || cursor_changed)) {
                 memcpy(cap->dib_bgra, cap->raw_bgra, cap->raw_size);
                 overlay_cursor(cap);
                 *out_bgra = cap->dib_bgra;
@@ -390,49 +398,66 @@ int32_t rmtdesk_capture_frame(
         }
 
         if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
-            if (init_dxgi(cap) != RMTDESK_OK) cap->backend = RMTDESK_CAP_GDI;
+            if (init_dxgi(cap) != RMTDESK_OK) {
+                cap->backend = RMTDESK_CAP_GDI;
+                cap->dxgi_retry_countdown = 60;
+            }
             return RMTDESK_ERR_ACCESS_LOST;
         }
 
         if (FAILED(hr) || !res) {
+            release_dxgi(cap);
             cap->backend = RMTDESK_CAP_GDI;
+            cap->dxgi_retry_countdown = 60;
         } else {
             ID3D11Texture2D* tex = NULL;
             hr = IDXGIResource_QueryInterface(res, &IID_ID3D11Texture2D, (void**)&tex);
             IDXGIResource_Release(res);
 
+            int unsupported_fmt = 0;
             if (SUCCEEDED(hr) && tex) {
                 D3D11_TEXTURE2D_DESC desc;
                 ID3D11Texture2D_GetDesc(tex, &desc);
-                if (desc.Width != cap->width || desc.Height != cap->height) {
-                    ensure_buffers(cap, desc.Width, desc.Height);
-                }
-                if (!cap->staging || cap->staging_w != desc.Width || cap->staging_h != desc.Height) {
-                    if (cap->staging) { ID3D11Texture2D_Release(cap->staging); cap->staging = NULL; }
-                    D3D11_TEXTURE2D_DESC sdesc = desc;
-                    sdesc.Usage = D3D11_USAGE_STAGING;
-                    sdesc.BindFlags = 0;
-                    sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                    sdesc.MiscFlags = 0;
-                    if (SUCCEEDED(ID3D11Device_CreateTexture2D(cap->device, &sdesc, NULL, &cap->staging))) {
-                        cap->staging_w = desc.Width;
-                        cap->staging_h = desc.Height;
+                if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+                    desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+                    unsupported_fmt = 1;
+                } else {
+                    if (desc.Width != cap->width || desc.Height != cap->height) {
+                        if (ensure_buffers(cap, desc.Width, desc.Height) != RMTDESK_OK) {
+                            ID3D11Texture2D_Release(tex);
+                            IDXGIOutputDuplication_ReleaseFrame(cap->dupl);
+                            return RMTDESK_ERR_OOM;
+                        }
                     }
-                }
-                if (cap->staging && cap->raw_bgra && cap->dib_bgra) {
-                    if (info.AccumulatedFrames > 0 || !cap->has_first_frame) {
-                        ID3D11DeviceContext_CopyResource(cap->ctx, (ID3D11Resource*)cap->staging, (ID3D11Resource*)tex);
-                        D3D11_MAPPED_SUBRESOURCE mapped;
-                        ZeroMemory(&mapped, sizeof(mapped));
-                        if (SUCCEEDED(ID3D11DeviceContext_Map(cap->ctx, (ID3D11Resource*)cap->staging, 0, D3D11_MAP_READ, 0, &mapped))) {
-                            uint32_t row_bytes = cap->width * 4;
-                            const uint8_t* src = (const uint8_t*)mapped.pData;
-                            uint8_t* dst = cap->raw_bgra;
-                            for (uint32_t y = 0; y < cap->height; y++) {
-                                memcpy(dst + (size_t)y * row_bytes, src + (size_t)y * mapped.RowPitch, row_bytes);
+                    if (!cap->staging || cap->staging_w != desc.Width || cap->staging_h != desc.Height) {
+                        if (cap->staging) { ID3D11Texture2D_Release(cap->staging); cap->staging = NULL; }
+                        D3D11_TEXTURE2D_DESC sdesc = desc;
+                        sdesc.Usage = D3D11_USAGE_STAGING;
+                        sdesc.BindFlags = 0;
+                        sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                        sdesc.MiscFlags = 0;
+                        if (SUCCEEDED(ID3D11Device_CreateTexture2D(cap->device, &sdesc, NULL, &cap->staging))) {
+                            cap->staging_w = desc.Width;
+                            cap->staging_h = desc.Height;
+                        }
+                    }
+                    if (cap->staging && cap->raw_bgra && cap->dib_bgra) {
+                        if (info.AccumulatedFrames > 0 || !cap->has_first_frame) {
+                            ID3D11DeviceContext_CopyResource(cap->ctx, (ID3D11Resource*)cap->staging, (ID3D11Resource*)tex);
+                            D3D11_MAPPED_SUBRESOURCE mapped;
+                            ZeroMemory(&mapped, sizeof(mapped));
+                            if (SUCCEEDED(ID3D11DeviceContext_Map(cap->ctx, (ID3D11Resource*)cap->staging, 0, D3D11_MAP_READ, 0, &mapped))) {
+                                uint32_t row_bytes = cap->width * 4;
+                                if (mapped.pData && mapped.RowPitch >= row_bytes) {
+                                    const uint8_t* src = (const uint8_t*)mapped.pData;
+                                    uint8_t* dst = cap->raw_bgra;
+                                    for (uint32_t y = 0; y < cap->height; y++) {
+                                        memcpy(dst + (size_t)y * row_bytes, src + (size_t)y * mapped.RowPitch, row_bytes);
+                                    }
+                                    cap->has_first_frame = 1;
+                                }
+                                ID3D11DeviceContext_Unmap(cap->ctx, (ID3D11Resource*)cap->staging, 0);
                             }
-                            ID3D11DeviceContext_Unmap(cap->ctx, (ID3D11Resource*)cap->staging, 0);
-                            cap->has_first_frame = 1;
                         }
                     }
                 }
@@ -440,7 +465,11 @@ int32_t rmtdesk_capture_frame(
             }
             IDXGIOutputDuplication_ReleaseFrame(cap->dupl);
 
-            if (cap->has_first_frame) {
+            if (unsupported_fmt) {
+                release_dxgi(cap);
+                cap->backend = RMTDESK_CAP_GDI;
+                cap->dxgi_retry_countdown = 120;
+            } else if (cap->has_first_frame && cap->dib_bgra && cap->raw_bgra) {
                 memcpy(cap->dib_bgra, cap->raw_bgra, cap->raw_size);
                 overlay_cursor(cap);
                 *out_bgra = cap->dib_bgra;
@@ -448,11 +477,19 @@ int32_t rmtdesk_capture_frame(
                 *out_height = cap->height;
                 *out_stride = cap->width * 4;
                 return RMTDESK_OK;
+            } else {
+                return RMTDESK_ERR_NO_FRAME;
             }
-            return RMTDESK_ERR_NO_FRAME;
         }
     }
 
+    if (cap->backend == RMTDESK_CAP_GDI && !cap->capture_all_monitors && cap->dxgi_retry_countdown > 0) {
+        if (--cap->dxgi_retry_countdown == 0) {
+            (void)init_dxgi(cap);
+        }
+    }
+
+    if (!cap->raw_bgra || !cap->dib_bgra) return RMTDESK_ERR_OOM;
     int rc = capture_gdi_into_raw(cap);
     if (rc != RMTDESK_OK) return rc;
     cap->has_first_frame = 1;

@@ -18,6 +18,17 @@ RmtdeskCapturer* rmtdesk_capture_create(uint32_t monitor_index) {
     uint32_t count = 0;
     if (CGGetActiveDisplayList(16, ids, &count) != kCGErrorSuccess || count == 0) return NULL;
 
+    /* Match rmtdesk_enum_monitors order: primary display first. */
+    CGDirectDisplayID main_id = CGMainDisplayID();
+    for (uint32_t i = 1; i < count; i++) {
+        if (ids[i] == main_id) {
+            CGDirectDisplayID tmp = ids[0];
+            ids[0] = ids[i];
+            ids[i] = tmp;
+            break;
+        }
+    }
+
     RmtdeskCapturer* cap = (RmtdeskCapturer*)calloc(1, sizeof(RmtdeskCapturer));
     if (!cap) return NULL;
     if (monitor_index == RMTDESK_MONITOR_ALL) {
@@ -53,10 +64,11 @@ void rmtdesk_capture_dimensions(const RmtdeskCapturer* cap, uint32_t* width, uin
 }
 
 int32_t rmtdesk_capture_frame(
-    RmtdeskCapturer* cap, uint32_t timeout_ms,
+    RmtdeskCapturer* cap, uint32_t timeout_ms, int32_t refresh_if_idle,
     uint8_t** out_bgra, uint32_t* out_width, uint32_t* out_height, uint32_t* out_stride
 ) {
     (void)timeout_ms;
+    (void)refresh_if_idle;
     if (!cap || !out_bgra || !out_width || !out_height || !out_stride) return RMTDESK_ERR_INVALID_ARG;
 
     CGImageRef image = cap->capture_all

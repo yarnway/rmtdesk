@@ -2,11 +2,12 @@ use std::collections::HashMap;
 
 /// Maximum payload bytes per UDP video shard (fits comfortably inside 1280-1500 byte MTU with headers).
 pub const VIDEO_SHARD_SIZE: usize = 1140;
+pub const MAX_FEC_DATA_SHARDS: u16 = 8192;
 
 #[derive(Debug, Clone)]
 pub struct VideoDataShard {
     pub frame_id: u32,
-    pub group_id: u8,
+    pub group_id: u16,
     pub shard_in_group: u8,
     pub group_data_count: u8,
     pub global_shard_idx: u16,
@@ -17,7 +18,8 @@ pub struct VideoDataShard {
 #[derive(Debug, Clone)]
 pub struct VideoParityShard {
     pub frame_id: u32,
-    pub group_id: u8,
+    pub group_id: u16,
+    pub group_base_idx: u16,
     pub group_data_count: u8,
     pub total_data_shards: u16,
     /// XOR of all data shard lengths (2 bytes LE) followed by XOR of zero-padded payloads.
@@ -34,10 +36,13 @@ pub fn encode_frame_with_fec(
 ) -> (Vec<VideoDataShard>, Vec<VideoParityShard>) {
     let k = (group_size as usize).clamp(2, 16);
     let total_shards = frame_bytes.len().div_ceil(VIDEO_SHARD_SIZE).max(1);
+    if total_shards > MAX_FEC_DATA_SHARDS as usize {
+        return (Vec::new(), Vec::new());
+    }
     let mut data_shards = Vec::with_capacity(total_shards);
     let mut parity_shards = Vec::with_capacity(total_shards.div_ceil(k));
 
-    let mut group_id = 0u8;
+    let mut group_id = 0u16;
     let mut global_idx = 0usize;
 
     while global_idx < total_shards {
@@ -77,6 +82,7 @@ pub fn encode_frame_with_fec(
         parity_shards.push(VideoParityShard {
             frame_id,
             group_id,
+            group_base_idx: global_idx as u16,
             group_data_count: group_count as u8,
             total_data_shards: total_shards as u16,
             parity_len_xor,
@@ -84,7 +90,7 @@ pub fn encode_frame_with_fec(
         });
 
         global_idx += group_count;
-        group_id = group_id.wrapping_add(1);
+        group_id = group_id.saturating_add(1);
     }
 
     (data_shards, parity_shards)
@@ -145,7 +151,7 @@ impl GroupState {
 
 struct FrameAssembly {
     total_data_shards: u16,
-    groups: HashMap<u8, GroupState>,
+    groups: HashMap<u16, GroupState>,
     shards: Vec<Option<Vec<u8>>>,
     filled: usize,
 }
@@ -162,7 +168,11 @@ impl FrameAssembly {
 
     fn insert_data(&mut self, shard: VideoDataShard) -> (bool, bool) {
         let gidx = shard.global_shard_idx as usize;
-        if gidx >= self.shards.len() || shard.group_data_count == 0 {
+        if gidx >= self.shards.len()
+            || shard.group_data_count == 0
+            || shard.shard_in_group >= shard.group_data_count
+            || shard.payload.len() > VIDEO_SHARD_SIZE
+        {
             return (false, false);
         }
         let group_base = gidx.saturating_sub(shard.shard_in_group as usize);
@@ -199,16 +209,15 @@ impl FrameAssembly {
     }
 
     fn insert_parity(&mut self, parity: VideoParityShard) -> (bool, bool) {
-        if parity.group_data_count == 0 {
+        if parity.group_data_count == 0
+            || parity.parity_bytes.len() > VIDEO_SHARD_SIZE
+            || (parity.group_base_idx as usize) >= self.shards.len()
+        {
             return (false, false);
         }
         let group_id = parity.group_id;
         let expected_cnt = parity.group_data_count;
-        let k = self
-            .groups
-            .get(&0)
-            .map(|g| g.expected_count as usize)
-            .unwrap_or(expected_cnt as usize);
+        let group_base = parity.group_base_idx as usize;
         let group = self
             .groups
             .entry(group_id)
@@ -218,7 +227,6 @@ impl FrameAssembly {
         let mut recovered_any = false;
         if group.try_recover() {
             recovered_any = true;
-            let group_base = (group_id as usize) * k;
             for (i, slot) in group.received.iter().enumerate() {
                 let target = group_base + i;
                 if target < self.shards.len() && self.shards[target].is_none() {
@@ -248,6 +256,7 @@ impl FrameAssembly {
 pub struct FecReassembler {
     frames: HashMap<u32, FrameAssembly>,
     highest_completed_id: Option<u32>,
+    highest_seen_id: Option<u32>,
     pub fec_recovered_packets: u64,
     pub dropped_incomplete_frames: u64,
 }
@@ -259,14 +268,22 @@ impl FecReassembler {
 
     pub fn push_data(&mut self, shard: VideoDataShard) -> Option<(u32, Vec<u8>)> {
         let fid = shard.frame_id;
-        if self.is_stale(fid) || shard.total_data_shards == 0 || shard.total_data_shards > 4096 {
+        if self.is_stale(fid)
+            || shard.total_data_shards == 0
+            || shard.total_data_shards > MAX_FEC_DATA_SHARDS
+            || shard.payload.len() > VIDEO_SHARD_SIZE
+        {
             return None;
         }
+        self.record_seen(fid);
         let total = shard.total_data_shards;
         let entry = self
             .frames
             .entry(fid)
             .or_insert_with(|| FrameAssembly::new(total));
+        if entry.total_data_shards != total {
+            return None;
+        }
         let (done, recovered) = entry.insert_data(shard);
         if recovered {
             self.fec_recovered_packets += 1;
@@ -274,20 +291,28 @@ impl FecReassembler {
         if done {
             return self.complete_frame(fid);
         }
-        self.prune_old(fid);
+        self.prune_old();
         None
     }
 
     pub fn push_parity(&mut self, parity: VideoParityShard) -> Option<(u32, Vec<u8>)> {
         let fid = parity.frame_id;
-        if self.is_stale(fid) || parity.total_data_shards == 0 || parity.total_data_shards > 4096 {
+        if self.is_stale(fid)
+            || parity.total_data_shards == 0
+            || parity.total_data_shards > MAX_FEC_DATA_SHARDS
+            || parity.parity_bytes.len() > VIDEO_SHARD_SIZE
+        {
             return None;
         }
+        self.record_seen(fid);
         let total = parity.total_data_shards;
         let entry = self
             .frames
             .entry(fid)
             .or_insert_with(|| FrameAssembly::new(total));
+        if entry.total_data_shards != total {
+            return None;
+        }
         let (done, recovered) = entry.insert_parity(parity);
         if recovered {
             self.fec_recovered_packets += 1;
@@ -295,8 +320,15 @@ impl FecReassembler {
         if done {
             return self.complete_frame(fid);
         }
-        self.prune_old(fid);
+        self.prune_old();
         None
+    }
+
+    fn record_seen(&mut self, fid: u32) {
+        self.highest_seen_id = Some(match self.highest_seen_id {
+            Some(prev) => prev.max(fid),
+            None => fid,
+        });
     }
 
     fn is_stale(&self, fid: u32) -> bool {
@@ -318,12 +350,22 @@ impl FecReassembler {
         Some((fid, bytes))
     }
 
-    fn prune_old(&mut self, latest_seen: u32) {
+    fn prune_old(&mut self) {
         if self.frames.len() > 4 {
-            let cutoff = latest_seen.saturating_sub(2);
-            let before = self.frames.len();
-            self.frames.retain(|&id, _| id >= cutoff);
-            self.dropped_incomplete_frames += (before - self.frames.len()) as u64;
+            if let Some(high) = self.highest_seen_id {
+                let cutoff = high.saturating_sub(2);
+                let before = self.frames.len();
+                self.frames.retain(|&id, _| id >= cutoff);
+                self.dropped_incomplete_frames += (before - self.frames.len()) as u64;
+            }
+            while self.frames.len() > 4 {
+                if let Some(&oldest_id) = self.frames.keys().min() {
+                    self.frames.remove(&oldest_id);
+                    self.dropped_incomplete_frames += 1;
+                } else {
+                    break;
+                }
+            }
         }
     }
 }
@@ -363,5 +405,45 @@ mod tests {
         assert_eq!(fid, 42);
         assert_eq!(recovered, payload);
         assert_eq!(rx.fec_recovered_packets, 3);
+    }
+
+    #[test]
+    fn fec_handles_large_frame_groups_and_bounded_descending_ids() {
+        // Large frame exceeding 256 groups at k=3 (> 875 KiB)
+        let large: Vec<u8> = (0..920_000).map(|i| (i % 251) as u8).collect();
+        let (data, parity) = encode_frame_with_fec(10, &large, 3);
+        assert!(parity.len() > 256);
+
+        let mut rx = FecReassembler::new();
+        // Drop 1 packet from last partial group and deliver parity first!
+        let last_shard = data.last().unwrap().global_shard_idx;
+        let last_parity = parity.last().unwrap().clone();
+        assert!(rx.push_parity(last_parity).is_none());
+        let mut completed = None;
+        for shard in data {
+            if shard.global_shard_idx == last_shard {
+                continue;
+            }
+            if let Some(done) = rx.push_data(shard) {
+                completed = Some(done);
+            }
+        }
+        let (fid, rec) = completed.expect("trailing partial group must recover even when parity arrives first");
+        assert_eq!(fid, 10);
+        assert_eq!(rec, large);
+
+        // Descending incomplete frame IDs must stay bounded to <= 4 entries
+        for fid in (1..=100).rev() {
+            rx.push_data(VideoDataShard {
+                frame_id: fid,
+                group_id: 0,
+                shard_in_group: 0,
+                group_data_count: 2,
+                global_shard_idx: 0,
+                total_data_shards: 2,
+                payload: vec![1, 2, 3],
+            });
+            assert!(rx.frames.len() <= 4);
+        }
     }
 }

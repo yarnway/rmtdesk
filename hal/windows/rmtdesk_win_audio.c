@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "rmtdesk_hal.h"
@@ -241,7 +242,12 @@ RmtdeskAudioPlayer* rmtdesk_audio_player_create(void) {
     }
 
     UINT32 buf_frames = 0;
-    IAudioClient_GetBufferSize(client, &buf_frames);
+    hr = IAudioClient_GetBufferSize(client, &buf_frames);
+    if (FAILED(hr) || buf_frames == 0) {
+        IAudioClient_Release(client);
+        IMMDevice_Release(device);
+        return NULL;
+    }
 
     IAudioRenderClient* render = NULL;
     hr = IAudioClient_GetService(client, &LOCAL_IID_IAudioRenderClient, (void**)&render);
@@ -289,7 +295,7 @@ int32_t rmtdesk_audio_player_write(
     float volume
 ) {
     if (!player || !samples || frame_count == 0) return RMTDESK_ERR_INVALID_ARG;
-    if (volume < 0.0f) volume = 0.0f;
+    if (!isfinite(volume) || volume < 0.0f) volume = 0.0f;
     if (volume > 1.5f) volume = 1.5f;
 
     UINT32 padding = 0;
@@ -306,8 +312,9 @@ int32_t rmtdesk_audio_player_write(
     UINT32 to_write = frame_count < avail ? frame_count : avail;
 
     BYTE* dst_bytes = NULL;
-    if (FAILED(IAudioRenderClient_GetBuffer(player->render, to_write, &dst_bytes)) || !dst_bytes) {
-        return RMTDESK_ERR_PLATFORM;
+    HRESULT ghr = IAudioRenderClient_GetBuffer(player->render, to_write, &dst_bytes);
+    if (FAILED(ghr) || !dst_bytes) {
+        return (ghr == AUDCLNT_E_DEVICE_INVALIDATED) ? RMTDESK_ERR_ACCESS_LOST : RMTDESK_ERR_PLATFORM;
     }
 
     int16_t* dst = (int16_t*)dst_bytes;

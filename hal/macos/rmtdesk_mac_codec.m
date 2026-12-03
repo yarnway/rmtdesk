@@ -244,7 +244,10 @@ int32_t rmtdesk_h264_decoder_decode_rgba(
     /* Split Annex-B NAL units into SPS/PPS and AVCC length-prefixed slice payload */
     const uint8_t *sps = NULL, *pps = NULL;
     size_t sps_len = 0, pps_len = 0;
-    uint8_t* avcc = (uint8_t*)malloc(h264_len + 64);
+    size_t extra = (size_t)h264_len / 3 + 16;
+    if ((size_t)h264_len > SIZE_MAX - extra) return RMTDESK_ERR_OOM;
+    size_t avcc_cap = (size_t)h264_len + extra;
+    uint8_t* avcc = (uint8_t*)malloc(avcc_cap);
     if (!avcc) return RMTDESK_ERR_OOM;
     size_t avcc_len = 0;
 
@@ -268,6 +271,10 @@ int32_t rmtdesk_h264_decoder_decode_rgba(
             if (nt == 7) { sps = h264_data + start; sps_len = nlen; }
             else if (nt == 8) { pps = h264_data + start; pps_len = nlen; }
             else {
+                if (avcc_len + 4 + nlen > avcc_cap) {
+                    free(avcc);
+                    return RMTDESK_ERR_CODEC;
+                }
                 avcc[avcc_len++] = (uint8_t)(nlen >> 24);
                 avcc[avcc_len++] = (uint8_t)(nlen >> 16);
                 avcc[avcc_len++] = (uint8_t)(nlen >> 8);

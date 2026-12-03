@@ -37,15 +37,20 @@ impl DeviceId {
     }
 
     pub fn parse_flexible(input: &str) -> Result<Self, ProtoError> {
-        let clean: String = input
-            .chars()
-            .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
-            .collect();
-        if clean.len() != 9 || !clean.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(ProtoError::InvalidDeviceId);
+        let mut digits = 0;
+        let mut num = 0;
+        for ch in input.chars() {
+            match ch {
+                '0'..='9' if digits < 9 => {
+                    num = num * 10 + (ch as u32 - '0' as u32);
+                    digits += 1;
+                }
+                '-' | '_' => {}
+                ch if ch.is_whitespace() => {}
+                _ => return Err(ProtoError::InvalidDeviceId),
+            }
         }
-        let num: u32 = clean.parse().map_err(|_| ProtoError::InvalidDeviceId)?;
-        if !(Self::MIN..=Self::MAX).contains(&num) {
+        if digits != 9 || !(Self::MIN..=Self::MAX).contains(&num) {
             return Err(ProtoError::InvalidDeviceId);
         }
         Ok(Self(num))

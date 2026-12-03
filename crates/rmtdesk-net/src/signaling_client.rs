@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rand::RngCore;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::io::AsyncWriteExt;
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use rmtdesk_proto::identity::DeviceId;
@@ -16,16 +16,19 @@ use rmtdesk_proto::signaling::{
     TransportPreference, UdpProbePacket,
 };
 
-use crate::NetError;
+use crate::{proxy::{connect_signaling, HttpTunnel, ProxyMode}, tcp_framing::TcpFrameReader, NetError};
 
 const MAX_SIGNALING_MSG: usize = 256 * 1024;
-type PendingPairMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<PairGrant, NetError>>>>>;
+const SIGNALING_HEARTBEAT: Duration = Duration::from_secs(5);
+const SIGNALING_IDLE_TIMEOUT: Duration = Duration::from_secs(16);
+const SIGNALING_WRITE_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignalingStatus {
     Connecting,
     Online {
         server_tcp: SocketAddr,
+        tunnel: Option<HttpTunnel>,
         server_udp: SocketAddr,
         observed_ip: IpAddr,
         public_udp_addr: Option<SocketAddr>,
@@ -42,6 +45,7 @@ pub struct IncomingPairInfo {
     pub peer_endpoints: Vec<SocketAddr>,
     pub transport_pref: TransportPreference,
     pub server_tcp: SocketAddr,
+    pub tunnel: Option<HttpTunnel>,
     pub server_udp: SocketAddr,
 }
 
@@ -53,6 +57,7 @@ pub struct PairGrant {
     pub peer_endpoints: Vec<SocketAddr>,
     pub transport_pref: TransportPreference,
     pub server_tcp: SocketAddr,
+    pub tunnel: Option<HttpTunnel>,
     pub server_udp: SocketAddr,
 }
 
@@ -64,12 +69,12 @@ enum SignalCmd {
         pref: TransportPreference,
         reply: oneshot::Sender<Result<PairGrant, NetError>>,
     },
-    Shutdown,
 }
 
 pub struct SignalingClient {
     cmd_tx: mpsc::Sender<SignalCmd>,
     status_rx: watch::Receiver<SignalingStatus>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl SignalingClient {
@@ -78,20 +83,32 @@ impl SignalingClient {
         auth_token: Option<String>,
         device_id: DeviceId,
     ) -> (Self, mpsc::Receiver<IncomingPairInfo>) {
+        Self::connect_with_proxy(server_addr, auth_token, device_id, ProxyMode::Direct)
+    }
+
+    pub fn connect_with_proxy(
+        server_addr: String,
+        auth_token: Option<String>,
+        device_id: DeviceId,
+        proxy_mode: ProxyMode,
+    ) -> (Self, mpsc::Receiver<IncomingPairInfo>) {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SignalCmd>(32);
         let (incoming_tx, incoming_rx) = mpsc::channel::<IncomingPairInfo>(16);
         let (status_tx, status_rx) = watch::channel(SignalingStatus::Connecting);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
-        tokio::spawn(run_signaling_loop(
-            server_addr,
-            auth_token,
-            device_id,
-            cmd_rx,
-            incoming_tx,
-            status_tx,
-        ));
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.wait_for(|&stop| stop) => {}
+                _ = run_signaling_loop(
+                    server_addr, proxy_mode, auth_token, device_id, cmd_rx, incoming_tx, status_tx.clone(),
+                ) => {}
+            }
+            let _ = status_tx.send(SignalingStatus::Disconnected);
+        });
 
-        (Self { cmd_tx, status_rx }, incoming_rx)
+        (Self { cmd_tx, status_rx, shutdown_tx }, incoming_rx)
     }
 
     pub fn status(&self) -> SignalingStatus {
@@ -127,7 +144,7 @@ impl SignalingClient {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.cmd_tx.try_send(SignalCmd::Shutdown);
+        self.shutdown_tx.send_replace(true);
     }
 }
 
@@ -136,53 +153,62 @@ impl SignalingClient {
 pub async fn prepare_udp_endpoints(
     server_udp: SocketAddr,
 ) -> Result<(Arc<UdpSocket>, Vec<SocketAddr>, Option<SocketAddr>), NetError> {
+    let sock = bind_peer_udp(server_udp)?;
+    let local_port = sock.local_addr()?.port();
+    let mut candidates = Vec::new();
+    let public_addr = probe_public_udp(&sock, server_udp).await;
+    if let Some(public) = public_addr {
+        candidates.push(public);
+    }
+    if let Ok(probe_socket) = std::net::UdpSocket::bind(unspecified_udp_addr(server_udp)) {
+        if probe_socket.connect(server_udp).is_ok() {
+            if let Ok(local) = probe_socket.local_addr() {
+                let endpoint = SocketAddr::new(local.ip(), local_port);
+                if !candidates.contains(&endpoint) {
+                    candidates.push(endpoint);
+                }
+            }
+        }
+    }
+    Ok((sock, candidates, public_addr))
+}
+
+fn unspecified_udp_addr(server_udp: SocketAddr) -> SocketAddr {
+    SocketAddr::new(
+        if server_udp.is_ipv4() {
+            Ipv4Addr::UNSPECIFIED.into()
+        } else {
+            std::net::Ipv6Addr::UNSPECIFIED.into()
+        },
+        0,
+    )
+}
+
+pub(crate) async fn prepare_session_udp(
+    server_udp: SocketAddr,
+    preference: TransportPreference,
+) -> Result<(Arc<UdpSocket>, Vec<SocketAddr>, Option<SocketAddr>), NetError> {
+    if preference == TransportPreference::AutoDirectFirst {
+        prepare_udp_endpoints(server_udp).await
+    } else {
+        // Relay-only sessions can start immediately without waiting for the public UDP probe.
+        Ok((bind_peer_udp(server_udp)?, Vec::new(), None))
+    }
+}
+
+pub(crate) fn bind_peer_udp(server_udp: SocketAddr) -> Result<Arc<UdpSocket>, NetError> {
     let raw_sock = socket2::Socket::new(
-        socket2::Domain::IPV4,
+        socket2::Domain::for_address(server_udp),
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
     )?;
     let _ = raw_sock.set_recv_buffer_size(2 * 1024 * 1024);
     let _ = raw_sock.set_send_buffer_size(2 * 1024 * 1024);
     raw_sock.set_nonblocking(true)?;
-    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    let bind_addr = unspecified_udp_addr(server_udp);
     raw_sock.bind(&bind_addr.into())?;
     let std_sock: std::net::UdpSocket = raw_sock.into();
-    let sock = Arc::new(UdpSocket::from_std(std_sock)?);
-    let local_port = sock.local_addr()?.port();
-
-    let mut candidates = Vec::new();
-
-    // Probe server UDP reflector (STUN-like) to obtain NAT public IP:port
-    let public_addr = probe_public_udp(&sock, server_udp).await;
-    if let Some(pub_ep) = public_addr {
-        candidates.push(pub_ep);
-    }
-
-    // Discover outbound LAN IP via non-blocking UDP connect trick
-    if let Ok(probe_sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        let target = if server_udp.ip().is_loopback() {
-            server_udp
-        } else {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53)
-        };
-        if probe_sock.connect(target).is_ok() {
-            if let Ok(local) = probe_sock.local_addr() {
-                let ep = SocketAddr::new(local.ip(), local_port);
-                if !candidates.contains(&ep) {
-                    candidates.push(ep);
-                }
-            }
-        }
-    }
-
-    if server_udp.ip().is_loopback() {
-        let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
-        if !candidates.contains(&lo) {
-            candidates.push(lo);
-        }
-    }
-
-    Ok((sock, candidates, public_addr))
+    Ok(Arc::new(UdpSocket::from_std(std_sock)?))
 }
 
 async fn probe_public_udp(sock: &UdpSocket, server_udp: SocketAddr) -> Option<SocketAddr> {
@@ -192,9 +218,12 @@ async fn probe_public_udp(sock: &UdpSocket, server_udp: SocketAddr) -> Option<So
 
     for _ in 0..3 {
         let _ = sock.send_to(&probe, server_udp).await;
-        if let Ok(Ok((n, _))) =
+        if let Ok(Ok((n, src))) =
             tokio::time::timeout(Duration::from_millis(250), sock.recv_from(&mut buf)).await
         {
+            if src != server_udp {
+                continue;
+            }
             if let Some(UdpProbePacket::Observed {
                 nonce: rnonce,
                 observed_addr,
@@ -213,31 +242,29 @@ async fn write_msg<W: AsyncWriteExt + Unpin>(
     w: &mut W,
     msg: &ClientToServer,
 ) -> std::io::Result<()> {
-    let data = bincode::serialize(msg)
+    let mut frame = vec![0u8; 4];
+    bincode::serialize_into(&mut frame, msg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    w.write_all(&(data.len() as u32).to_be_bytes()).await?;
-    w.write_all(&data).await?;
-    w.flush().await
+    let payload_len = (frame.len() - 4) as u32;
+    frame[..4].copy_from_slice(&payload_len.to_be_bytes());
+    tokio::time::timeout(SIGNALING_WRITE_TIMEOUT, w.write_all(&frame))
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
 }
 
-async fn read_msg<R: AsyncReadExt + Unpin>(r: &mut R) -> std::io::Result<ServerToClient> {
-    let mut len_buf = [0u8; 4];
-    r.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_SIGNALING_MSG {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid signaling size",
-        ));
-    }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await?;
-    bincode::deserialize(&buf)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+async fn read_msg<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut TcpFrameReader<R>,
+) -> Result<ServerToClient, NetError> {
+    let payload = reader.recv().await?;
+    Ok(rmtdesk_proto::deserialize_bounded(
+        &payload,
+        MAX_SIGNALING_MSG,
+    )?)
 }
 
 async fn run_signaling_loop(
     server_addr: String,
+    proxy_mode: ProxyMode,
     auth_token: Option<String>,
     device_id: DeviceId,
     mut cmd_rx: mpsc::Receiver<SignalCmd>,
@@ -248,57 +275,34 @@ async fn run_signaling_loop(
 
     loop {
         let _ = status_tx.send(SignalingStatus::Connecting);
-        let resolved: SocketAddr = match tokio::net::lookup_host(&server_addr).await {
-            Ok(mut iter) => match iter.find(|a| a.is_ipv4()).or_else(|| iter.next()) {
-                Some(addr) => addr,
-                None => {
-                    let _ = status_tx.send(SignalingStatus::Reconnecting(format!(
-                        "无法解析服务器地址: {server_addr}"
-                    )));
+        let (stream, tunnel) =
+            match tokio::time::timeout(Duration::from_secs(6), connect_signaling(&server_addr, proxy_mode))
+                .await
+            {
+                Ok(Ok(stream)) => stream,
+                result => {
+                    let reason = match result {
+                        Ok(Err(error)) => format!("连接信令服务器失败: {error}"),
+                        _ => "连接信令服务器超时".into(),
+                    };
+                    let _ = status_tx.send(SignalingStatus::Reconnecting(reason));
                     if wait_or_shutdown(&mut cmd_rx, backoff_ms).await {
                         break;
                     }
                     backoff_ms = (backoff_ms * 2).min(10_000);
                     continue;
                 }
-            },
-            Err(e) => {
-                let _ = status_tx.send(SignalingStatus::Reconnecting(format!(
-                    "域名解析失败: {e}"
-                )));
-                if wait_or_shutdown(&mut cmd_rx, backoff_ms).await {
-                    break;
-                }
-                backoff_ms = (backoff_ms * 2).min(10_000);
-                continue;
+            };
+        let Ok(resolved) = stream.peer_addr() else {
+            if wait_or_shutdown(&mut cmd_rx, backoff_ms).await {
+                break;
             }
-        };
-
-        let stream = match tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(resolved)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                let _ = status_tx.send(SignalingStatus::Reconnecting(format!(
-                    "连接信令服务器失败: {e}"
-                )));
-                if wait_or_shutdown(&mut cmd_rx, backoff_ms).await {
-                    break;
-                }
-                backoff_ms = (backoff_ms * 2).min(10_000);
-                continue;
-            }
-            Err(_) => {
-                let _ = status_tx.send(SignalingStatus::Reconnecting(
-                    "连接信令服务器超时".to_string(),
-                ));
-                if wait_or_shutdown(&mut cmd_rx, backoff_ms).await {
-                    break;
-                }
-                backoff_ms = (backoff_ms * 2).min(10_000);
-                continue;
-            }
+            backoff_ms = (backoff_ms * 2).min(10_000);
+            continue;
         };
         let _ = stream.set_nodelay(true);
-        let (mut reader, mut writer) = stream.into_split();
+        let (read_half, mut writer) = stream.into_split();
+        let mut reader = TcpFrameReader::new(read_half, MAX_SIGNALING_MSG);
 
         let reg = ClientToServer::Register {
             device_id,
@@ -316,83 +320,104 @@ async fn run_signaling_loop(
             continue;
         }
 
-        let (observed_ip, server_udp) = match tokio::time::timeout(Duration::from_secs(6), read_msg(&mut reader)).await {
-            Ok(Ok(ServerToClient::Registered {
-                observed_tcp_ip,
-                udp_relay_port,
-                ..
-            })) => {
-                let udp_addr = SocketAddr::new(resolved.ip(), udp_relay_port);
-                (observed_tcp_ip, udp_addr)
-            }
-            Ok(Ok(ServerToClient::PairError { message, .. })) => {
-                let _ = status_tx.send(SignalingStatus::Reconnecting(message));
-                if wait_or_shutdown(&mut cmd_rx, 5000).await {
-                    break;
+        let (observed_ip, server_udp) =
+            match tokio::time::timeout(Duration::from_secs(6), read_msg(&mut reader)).await {
+                Ok(Ok(ServerToClient::Registered {
+                    observed_tcp_ip,
+                    udp_relay_port,
+                    ..
+                })) => {
+                    let udp_addr = SocketAddr::new(resolved.ip(), udp_relay_port);
+                    (observed_tcp_ip, udp_addr)
                 }
-                continue;
-            }
-            _ => {
-                if wait_or_shutdown(&mut cmd_rx, backoff_ms).await {
-                    break;
+                Ok(Ok(ServerToClient::PairError { message, .. })) => {
+                    let _ = status_tx.send(SignalingStatus::Reconnecting(message));
+                    if wait_or_shutdown(&mut cmd_rx, 5000).await {
+                        break;
+                    }
+                    continue;
                 }
-                backoff_ms = (backoff_ms * 2).min(10_000);
-                continue;
-            }
-        };
+                _ => {
+                    if wait_or_shutdown(&mut cmd_rx, backoff_ms).await {
+                        break;
+                    }
+                    backoff_ms = (backoff_ms * 2).min(10_000);
+                    continue;
+                }
+            };
 
-        // Discover our NAT public UDP endpoint once registered
-        let public_udp = match prepare_udp_endpoints(server_udp).await {
-            Ok((_sock, local_eps, pub_ep)) => {
-                let _ = write_msg(
+        let udp_endpoints = if tunnel.is_none() {
+            prepare_udp_endpoints(server_udp).await.ok()
+        } else {
+            None
+        };
+        let public_udp = match udp_endpoints {
+            Some((_socket, local_addrs, public_udp_addr)) => {
+                if write_msg(
                     &mut writer,
                     &ClientToServer::UpdateEndpoints {
-                        local_addrs: local_eps,
-                        public_udp_addr: pub_ep,
+                        local_addrs,
+                        public_udp_addr,
                     },
                 )
-                .await;
-                pub_ep
+                .await
+                .is_err()
+                {
+                    if wait_or_shutdown(&mut cmd_rx, backoff_ms).await {
+                        break;
+                    }
+                    backoff_ms = (backoff_ms * 2).min(10_000);
+                    continue;
+                }
+                public_udp_addr
             }
-            Err(_) => None,
+            None => None,
         };
 
-        backoff_ms = 600;
+        let online_started = std::time::Instant::now();
         info!(%device_id, %resolved, %server_udp, ?public_udp, "registered with signaling server");
         let _ = status_tx.send(SignalingStatus::Online {
             server_tcp: resolved,
+            tunnel: tunnel.clone(),
             server_udp,
             observed_ip,
             public_udp_addr: public_udp,
         });
 
-        let pending_pairs: PendingPairMap = Arc::new(Mutex::new(HashMap::new()));
-        let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
+        let mut pending_pairs: HashMap<u64, oneshot::Sender<Result<PairGrant, NetError>>> =
+            HashMap::new();
+        let mut ping_interval = tokio::time::interval(SIGNALING_HEARTBEAT);
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let idle = tokio::time::sleep(SIGNALING_IDLE_TIMEOUT);
+        tokio::pin!(idle);
         let mut shutdown_requested = false;
 
         loop {
             tokio::select! {
+                _ = &mut idle => break,
                 _ = ping_interval.tick() => {
+                    pending_pairs.retain(|_, reply| !reply.is_closed());
                     if write_msg(&mut writer, &ClientToServer::Ping { ts_ms: now_ms() }).await.is_err() {
                         break;
                     }
                 }
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        Some(SignalCmd::Shutdown) | None => {
+                        None => {
                             shutdown_requested = true;
                             break;
                         }
                         Some(SignalCmd::Pair { session_id, target, viewer_endpoints, pref, reply }) => {
-                            pending_pairs.lock().await.insert(session_id, reply);
+                            if reply.is_closed() { continue; }
+                            pending_pairs.insert(session_id, reply);
                             let req = ClientToServer::PairRequest {
                                 session_id,
                                 target_device_id: target,
                                 viewer_endpoints,
-                                transport_pref: pref,
+                                transport_pref: if tunnel.is_some() { TransportPreference::TcpRelayOnly } else { pref },
                             };
                             if write_msg(&mut writer, &req).await.is_err() {
-                                if let Some(tx) = pending_pairs.lock().await.remove(&session_id) {
+                                if let Some(tx) = pending_pairs.remove(&session_id) {
                                     let _ = tx.send(Err(NetError::Signaling("信令发送失败".into())));
                                 }
                                 break;
@@ -401,6 +426,9 @@ async fn run_signaling_loop(
                     }
                 }
                 msg = read_msg(&mut reader) => {
+                    if msg.is_ok() {
+                        idle.as_mut().reset(tokio::time::Instant::now() + SIGNALING_IDLE_TIMEOUT);
+                    }
                     match msg {
                         Ok(ServerToClient::Pong { .. }) => {}
                         Ok(ServerToClient::IncomingPair { session_id, from_device_id, peer_os, peer_endpoints, transport_pref }) => {
@@ -409,13 +437,14 @@ async fn run_signaling_loop(
                                 from_device_id,
                                 peer_os,
                                 peer_endpoints,
-                                transport_pref,
+                                transport_pref: if tunnel.is_some() { TransportPreference::TcpRelayOnly } else { transport_pref },
                                 server_tcp: resolved,
+                                tunnel: tunnel.clone(),
                                 server_udp,
                             });
                         }
                         Ok(ServerToClient::PairReady { session_id, target_device_id, peer_os, peer_endpoints, transport_pref }) => {
-                            if let Some(tx) = pending_pairs.lock().await.remove(&session_id) {
+                            if let Some(tx) = pending_pairs.remove(&session_id) {
                                 let _ = tx.send(Ok(PairGrant {
                                     session_id,
                                     target_device_id,
@@ -423,12 +452,13 @@ async fn run_signaling_loop(
                                     peer_endpoints,
                                     transport_pref,
                                     server_tcp: resolved,
+                                    tunnel: tunnel.clone(),
                                     server_udp,
                                 }));
                             }
                         }
                         Ok(ServerToClient::PairError { session_id, message, .. }) => {
-                            if let Some(tx) = pending_pairs.lock().await.remove(&session_id) {
+                            if let Some(tx) = pending_pairs.remove(&session_id) {
                                 let _ = tx.send(Err(NetError::Signaling(message)));
                             }
                         }
@@ -443,16 +473,25 @@ async fn run_signaling_loop(
         }
 
         // Fail any in-flight pair requests
-        let mut pairs = pending_pairs.lock().await;
-        for (_, tx) in pairs.drain() {
+        for (_, tx) in pending_pairs {
             let _ = tx.send(Err(NetError::Signaling("信令连接中断".into())));
         }
 
         if shutdown_requested {
-            let _ = status_tx.send(SignalingStatus::Disconnected);
             break;
         }
+        if online_started.elapsed() >= Duration::from_secs(10) {
+            backoff_ms = 600;
+        } else {
+            backoff_ms = (backoff_ms * 2).min(10_000);
+        }
         debug!("reconnecting signaling client...");
+        drop(reader);
+        drop(writer);
+        let _ = status_tx.send(SignalingStatus::Reconnecting("信令连接中断".into()));
+        if wait_or_shutdown(&mut cmd_rx, backoff_ms).await {
+            break;
+        }
     }
 }
 
@@ -464,12 +503,41 @@ async fn wait_or_shutdown(cmd_rx: &mut mpsc::Receiver<SignalCmd>, delay_ms: u64)
             _ = &mut sleep => return false,
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(SignalCmd::Shutdown) | None => return true,
+                    None => return true,
                     Some(SignalCmd::Pair { reply, .. }) => {
                         let _ = reply.send(Err(NetError::Signaling("当前未连接信令服务器".into())));
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn explicit_relay_routes_skip_udp_reflector_discovery() {
+        let reflector = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for preference in [
+            TransportPreference::TcpRelayOnly,
+            TransportPreference::UdpRelayFirst,
+        ] {
+            let (_, candidates, public) = tokio::time::timeout(
+                Duration::from_millis(300),
+                prepare_session_udp(reflector.local_addr().unwrap(), preference),
+            )
+            .await
+            .expect("no need to wait for an unresponsive UDP reflector")
+            .unwrap();
+            assert!(candidates.is_empty());
+            assert!(public.is_none());
+        }
+        let mut buffer = [0; 32];
+        assert_eq!(
+            reflector.try_recv_from(&mut buffer).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }

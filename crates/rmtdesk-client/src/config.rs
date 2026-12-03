@@ -3,10 +3,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::i18n::Language;
+use rmtdesk_net::proxy::ProxyMode;
 use rmtdesk_ffi::platform::{local_appdata_dir, secret_protect, secret_unprotect};
 use rmtdesk_proto::identity::{DeviceId, DeviceIdentity};
 use rmtdesk_proto::invite::{CodeVerificationKind, ConnectAuthMode};
-use rmtdesk_proto::session::{QualityPreset, ALL_MONITORS_INDEX};
+use rmtdesk_proto::session::ALL_MONITORS_INDEX;
 use rmtdesk_proto::signaling::{OsKind, TransportPreference, DEFAULT_SERVER_PORT};
 use serde::{Deserialize, Serialize};
 
@@ -23,24 +25,6 @@ pub enum MacKeyMapping {
 
 impl MacKeyMapping {
     pub const ALL: [Self; 3] = [Self::SwapCtrlCmd, Self::WinAsCmd, Self::None];
-
-    pub fn label_zh(self) -> &'static str {
-        match self {
-            Self::SwapCtrlCmd => "Ctrl ↔ Command 互换（推荐）",
-            Self::WinAsCmd => "Win 映射为 Command（Ctrl 保持 Control）",
-            Self::None => "原样透传（不映射）",
-        }
-    }
-
-    pub fn desc_zh(self) -> &'static str {
-        match self {
-            Self::SwapCtrlCmd => "远控 macOS 时使用 Ctrl+C/V 即可触发 ⌘C/⌘V，更贴合 Windows 习惯",
-            Self::WinAsCmd => {
-                "保留 macOS 原生修饰键区分，Win 键对应 ⌘ Command、Ctrl 对应 ⌃ Control"
-            }
-            Self::None => "直接发送原始虚拟键码，适合已自配键位映射工具的进阶用户",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,9 +45,9 @@ pub struct AppConfig {
     #[serde(default = "default_port")]
     pub embedded_server_port: u16,
     #[serde(default)]
-    pub default_quality: QualityPreset,
-    #[serde(default)]
     pub transport_pref: TransportPreference,
+    #[serde(default)]
+    pub proxy_mode: ProxyMode,
     #[serde(default = "default_true")]
     pub cross_os_shortcut_swap: bool,
     #[serde(default = "default_true")]
@@ -98,6 +82,8 @@ pub struct AppConfig {
     pub default_view_only: bool,
     #[serde(default = "default_true")]
     pub dark_mode: bool,
+    #[serde(default)]
+    pub language: Language,
     #[serde(default, alias = "unattended_enabled")]
     pub permanent_code_enabled: bool,
     #[serde(default = "default_true")]
@@ -141,8 +127,8 @@ impl Default for AppConfig {
             server_token: String::new(),
             embedded_server_enabled: true,
             embedded_server_port: DEFAULT_SERVER_PORT,
-            default_quality: QualityPreset::Auto,
             transport_pref: TransportPreference::AutoDirectFirst,
+            proxy_mode: ProxyMode::Direct,
             cross_os_shortcut_swap: true,
             auto_clipboard: true,
             share_audio_default: true,
@@ -160,6 +146,7 @@ impl Default for AppConfig {
             mac_key_mapping: MacKeyMapping::SwapCtrlCmd,
             default_view_only: false,
             dark_mode: true,
+            language: Language::default(),
             permanent_code_enabled: false,
             permanent_code_auto_accept: true,
             permanent_code_blob: None,
@@ -202,18 +189,44 @@ impl AppConfig {
         data_dir
     }
 
+    #[cfg(test)]
     pub fn load(data_dir: &Path) -> Self {
+        Self::load_with_status(data_dir).0
+    }
+
+    pub fn load_with_status(data_dir: &Path) -> (Self, Option<PathBuf>) {
         let path = data_dir.join("config.json");
-        if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(mut cfg) = serde_json::from_str::<Self>(&text) {
-                // Drop legacy 20-char hex recent IDs that cannot parse as 9-digit short IDs
-                cfg.recent_devices
-                    .retain(|d| DeviceId::parse_flexible(&d.device_id).is_ok());
-                cfg.sort_recent_devices();
-                return cfg;
+        if !path.exists() {
+            return (Self::default(), None);
+        }
+        match fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(mut cfg) => {
+                    // Drop legacy 20-char hex recent IDs that cannot parse as 9-digit short IDs
+                    cfg.recent_devices
+                        .retain(|d| DeviceId::parse_flexible(&d.device_id).is_ok());
+                    cfg.sort_recent_devices();
+                    return (cfg, None);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, path = %path.display(), "corrupt config.json; backing up");
+                }
+            },
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "unreadable config.json; backing up");
             }
         }
-        Self::default()
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backup = data_dir.join(format!("config.json.corrupt-{ts}"));
+        if let Err(error) = fs::rename(&path, &backup) {
+            tracing::warn!(%error, path = %path.display(), "failed to back up corrupt config.json");
+            return (Self::default(), None);
+        }
+        (Self::default(), Some(backup))
     }
 
     pub fn save(&self, data_dir: &Path) {
@@ -231,21 +244,29 @@ impl AppConfig {
         Ok(())
     }
 
+    pub fn remove_recent_device(&mut self, data_dir: &Path, device_id: &str) -> io::Result<()> {
+        let mut updated = self.clone();
+        updated
+            .recent_devices
+            .retain(|device| device.device_id != device_id);
+        updated.try_save(data_dir)?;
+        self.recent_devices = updated.recent_devices;
+        Ok(())
+    }
+
     pub fn load_permanent_code(&self) -> Option<String> {
         if !self.permanent_code_enabled {
             return None;
         }
         let blob = self.permanent_code_blob.as_ref()?;
         let plain = secret_unprotect(blob).ok()?;
-        String::from_utf8(plain)
-            .ok()
-            .filter(|s| (6..=32).contains(&s.len()))
+        String::from_utf8(plain).ok().filter(|s| is_valid_code(s))
     }
 
     pub fn set_permanent_code(&mut self, code: Option<&str>) -> Result<(), rmtdesk_ffi::FfiError> {
         match code.map(str::trim) {
             Some(pwd) => {
-                if !(6..=32).contains(&pwd.len()) {
+                if !is_valid_code(pwd) {
                     return Err(rmtdesk_ffi::FfiError::InvalidArg);
                 }
                 self.permanent_code_blob = Some(secret_protect(pwd.as_bytes())?);
@@ -294,24 +315,138 @@ impl AppConfig {
     }
 }
 
+pub(crate) fn is_valid_code(s: &str) -> bool {
+    let mut count = 0usize;
+    for ch in s.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            return false;
+        }
+        count += 1;
+        if count > 32 {
+            return false;
+        }
+    }
+    count >= 6
+}
+
 /// Loads or creates the persistent Ed25519 device identity protected by Windows DPAPI / macOS Keychain.
 pub fn load_or_create_identity(data_dir: &Path) -> DeviceIdentity {
-    let _ = fs::create_dir_all(data_dir);
+    use std::io::Write;
+
+    if let Err(error) = fs::create_dir_all(data_dir) {
+        tracing::warn!(%error, dir = %data_dir.display(), "failed to create data directory");
+    }
     let path = data_dir.join("identity.bin");
-    if let Ok(blob) = fs::read(&path) {
-        if let Ok(plain) = secret_unprotect(&blob) {
-            if plain.len() == 32 {
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&plain);
-                return DeviceIdentity::from_secret_bytes(key);
-            }
+    if path.exists() {
+        let mut decoded_key = None;
+        match fs::read(&path) {
+            Ok(blob) => match secret_unprotect(&blob) {
+                Ok(plain) if plain.len() == 32 => {
+                    let mut key = [0u8; 32];
+                    key.copy_from_slice(&plain);
+                    decoded_key = Some(key);
+                }
+                Ok(_) => tracing::warn!(path = %path.display(), "invalid identity.bin payload length"),
+                Err(error) => tracing::warn!(%error, path = %path.display(), "failed to unprotect identity.bin"),
+            },
+            Err(error) => tracing::warn!(%error, path = %path.display(), "failed to read identity.bin"),
+        }
+        if let Some(key) = decoded_key {
+            return DeviceIdentity::from_secret_bytes(key);
+        }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backup = data_dir.join(format!("identity.bin.corrupt-{ts}"));
+        if let Err(error) = fs::rename(&path, &backup) {
+            tracing::warn!(%error, path = %path.display(), "failed to back up corrupt identity.bin");
         }
     }
 
     let id = DeviceIdentity::generate();
     let secret = id.to_secret_bytes();
-    if let Ok(protected) = secret_protect(&secret) {
-        let _ = fs::write(path, protected);
+    match secret_protect(&secret) {
+        Ok(protected) => {
+            let write_res: io::Result<()> = (|| {
+                let mut pending = tempfile::NamedTempFile::new_in(data_dir)?;
+                pending.write_all(&protected)?;
+                pending.as_file().sync_all()?;
+                pending.persist(&path).map_err(|e| e.error)?;
+                Ok(())
+            })();
+            if let Err(error) = write_res {
+                tracing::warn!(%error, path = %path.display(), "failed to persist identity.bin");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to protect generated device identity");
+        }
     }
     id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removing_one_recent_device_survives_restart() {
+        let data = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.record_recent_device(DeviceId(123_456_789), "测试 A", OsKind::Windows);
+        config.record_recent_device(DeviceId(987_654_321), "测试 B", OsKind::Windows);
+        config.try_save(data.path()).unwrap();
+        config
+            .remove_recent_device(data.path(), "123456789")
+            .unwrap();
+
+        let saved = AppConfig::load(data.path());
+        assert_eq!(saved.recent_devices.len(), 1);
+        assert_eq!(saved.recent_devices[0].device_id, "987654321");
+    }
+
+    #[test]
+    fn old_settings_default_to_chinese_and_english_survives_reload() {
+        let data = tempfile::tempdir().unwrap();
+        fs::write(
+            data.path().join("config.json"),
+            r#"{"server_addr":"127.0.0.1:21116","server_token":"","dark_mode":false}"#,
+        )
+        .unwrap();
+
+        let mut config = AppConfig::load(data.path());
+        assert_eq!(config.language, Language::Chinese);
+        assert_eq!(config.proxy_mode, ProxyMode::Direct);
+        config.language = Language::English;
+        config.proxy_mode = ProxyMode::System;
+        config.try_save(data.path()).unwrap();
+
+        let saved = AppConfig::load(data.path());
+        assert_eq!(saved.language, Language::English);
+        assert_eq!(saved.proxy_mode, ProxyMode::System);
+        assert!(!saved.dark_mode);
+    }
+
+    #[test]
+    fn corrupt_config_is_backed_up_and_defaults_restored() {
+        let data = tempfile::tempdir().unwrap();
+        let cfg_path = data.path().join("config.json");
+        fs::write(&cfg_path, "{not json").unwrap();
+
+        let (cfg, backup) = AppConfig::load_with_status(data.path());
+        let backup_path = backup.expect("corrupt config should be backed up");
+        assert!(backup_path.is_file());
+        assert!(!cfg_path.exists());
+        assert_eq!(cfg.embedded_server_port, DEFAULT_SERVER_PORT);
+    }
+
+    #[test]
+    fn code_validation_counts_chars() {
+        assert!(is_valid_code("密码密码密码"));
+        assert!(!is_valid_code("12345"));
+        assert!(!is_valid_code("abc def12"));
+        let too_long: String = "a".repeat(33);
+        assert!(!is_valid_code(&too_long));
+    }
 }

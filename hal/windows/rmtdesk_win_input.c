@@ -44,9 +44,9 @@ static void map_normalized_to_virtual(
     LONG* out_abs_x,
     LONG* out_abs_y
 ) {
-    if (nx < 0.0f) nx = 0.0f;
+    if (!isfinite(nx) || nx < 0.0f) nx = 0.0f;
     if (nx > 1.0f) nx = 1.0f;
-    if (ny < 0.0f) ny = 0.0f;
+    if (!isfinite(ny) || ny < 0.0f) ny = 0.0f;
     if (ny > 1.0f) ny = 1.0f;
 
     int32_t vx = 0, vy = 0, vw = 1920, vh = 1080;

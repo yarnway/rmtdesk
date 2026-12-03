@@ -61,6 +61,7 @@ void rmtdesk_capture_dimensions(const RmtdeskCapturer* cap, uint32_t* width, uin
 int32_t rmtdesk_capture_frame(
     RmtdeskCapturer* cap,
     uint32_t timeout_ms,
+    int32_t refresh_if_idle,
     uint8_t** out_bgra,
     uint32_t* out_width,
     uint32_t* out_height,
@@ -171,19 +172,24 @@ RmtdeskTray* rmtdesk_tray_create(
     void* user_data
 );
 void rmtdesk_tray_set_tooltip(RmtdeskTray* tray, const char* tooltip_utf8);
+void rmtdesk_tray_set_menu_labels(RmtdeskTray* tray, const char* open, const char* copy_id, const char* quit);
 void rmtdesk_tray_destroy(RmtdeskTray* tray);
 
 /* --- Native HTTPS Client for Online Update Checks & MSI Downloads (Windows WinHTTP) --- */
 typedef void (*RmtdeskDownloadProgressCb)(uint64_t downloaded, uint64_t total, void* user_data);
+/* Resolve the current system HTTP proxy. NULL output means a direct route. */
+int32_t rmtdesk_system_http_proxy(const char* url_utf8, char** out_proxy);
 int32_t rmtdesk_http_get_utf8(
     const char* url_utf8,
     const char* user_agent_utf8,
+    int32_t use_system_proxy,
     char** out_body,
     uint32_t* out_len
 );
 int32_t rmtdesk_http_download_file(
     const char* url_utf8,
     const char* user_agent_utf8,
+    int32_t use_system_proxy,
     const char* dest_path_utf8,
     RmtdeskDownloadProgressCb progress_cb,
     void* user_data

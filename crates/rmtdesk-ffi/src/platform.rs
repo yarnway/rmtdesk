@@ -128,7 +128,8 @@ pub fn enum_monitors() -> Vec<MonitorInfo> {
     if rc != 0 {
         return Vec::new();
     }
-    raw[..count as usize]
+    let valid_count = (count as usize).min(raw.len());
+    raw[..valid_count]
         .iter()
         .map(|m| {
             let name = unsafe { CStr::from_ptr(m.name.as_ptr()) }
@@ -172,17 +173,27 @@ impl Drop for SingleInstanceGuard {
 }
 
 pub fn secret_protect(plain: &[u8]) -> Result<Vec<u8>, FfiError> {
+    let plain_len = u32::try_from(plain.len()).map_err(|_| FfiError::InvalidArg)?;
     let mut ptr_out: *mut u8 = ptr::null_mut();
     let mut out_len = 0u32;
     let rc = unsafe {
         sys::rmtdesk_secret_protect(
             plain.as_ptr(),
-            plain.len() as u32,
+            plain_len,
             &mut ptr_out,
             &mut out_len,
         )
     };
     FfiError::from_code(rc)?;
+    if out_len == 0 {
+        if !ptr_out.is_null() {
+            unsafe { sys::rmtdesk_free(ptr_out.cast()) };
+        }
+        return Ok(Vec::new());
+    }
+    if ptr_out.is_null() {
+        return Err(FfiError::Platform(-5));
+    }
     let slice = unsafe { std::slice::from_raw_parts(ptr_out, out_len as usize) };
     let vec = slice.to_vec();
     unsafe { sys::rmtdesk_free(ptr_out.cast()) };
@@ -190,20 +201,33 @@ pub fn secret_protect(plain: &[u8]) -> Result<Vec<u8>, FfiError> {
 }
 
 pub fn secret_unprotect(cipher: &[u8]) -> Result<Vec<u8>, FfiError> {
+    let cipher_len = u32::try_from(cipher.len()).map_err(|_| FfiError::InvalidArg)?;
     let mut ptr_out: *mut u8 = ptr::null_mut();
     let mut out_len = 0u32;
     let rc = unsafe {
         sys::rmtdesk_secret_unprotect(
             cipher.as_ptr(),
-            cipher.len() as u32,
+            cipher_len,
             &mut ptr_out,
             &mut out_len,
         )
     };
     FfiError::from_code(rc)?;
+    if out_len == 0 {
+        if !ptr_out.is_null() {
+            unsafe { sys::rmtdesk_free(ptr_out.cast()) };
+        }
+        return Ok(Vec::new());
+    }
+    if ptr_out.is_null() {
+        return Err(FfiError::Platform(-5));
+    }
     let slice = unsafe { std::slice::from_raw_parts(ptr_out, out_len as usize) };
     let vec = slice.to_vec();
-    unsafe { sys::rmtdesk_free(ptr_out.cast()) };
+    unsafe {
+        std::ptr::write_bytes(ptr_out, 0, out_len as usize);
+        sys::rmtdesk_free(ptr_out.cast());
+    }
     Ok(vec)
 }
 
@@ -219,6 +243,9 @@ pub fn clipboard_set_text(text: &str) -> Result<(), FfiError> {
 pub fn clipboard_get_text() -> Result<String, FfiError> {
     let mut out: *mut c_char = ptr::null_mut();
     FfiError::from_code(unsafe { sys::rmtdesk_clipboard_get_utf8(&mut out) })?;
+    if out.is_null() {
+        return Ok(String::new());
+    }
     let s = unsafe { CStr::from_ptr(out) }
         .to_string_lossy()
         .into_owned();

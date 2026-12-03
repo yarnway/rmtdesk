@@ -23,13 +23,15 @@ pub enum Icon {
     Key,
     Monitor,
     Mouse,
-    Gauge,
     Lock,
     Check,
+    Close,
     Download,
     ExternalLink,
     VolumeOn,
     VolumeOff,
+    Star,
+    StarFilled,
     Fullscreen,
     ArrowRight,
     Folder,
@@ -262,13 +264,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ];
             painter.add(egui::Shape::closed_line(pts, stroke));
         }
-        Icon::Gauge => {
-            let c = p(0.50, 0.62);
-            let r = s * 0.36;
-            draw_arc(painter, c, r, PI, 2.0 * PI, stroke);
-            painter.line_segment([c, p(0.72, 0.36)], stroke);
-            painter.circle_filled(c, (s * 0.06).max(1.2), color);
-        }
         Icon::Lock => {
             let body = Rect::from_min_max(p(0.20, 0.46), p(0.80, 0.88));
             painter.rect_stroke(body, Rounding::same(s * 0.10), stroke);
@@ -279,6 +274,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Check => {
             painter.line_segment([p(0.20, 0.52), p(0.42, 0.74)], stroke);
             painter.line_segment([p(0.42, 0.74), p(0.82, 0.28)], stroke);
+        }
+        Icon::Close => {
+            painter.line_segment([p(0.24, 0.24), p(0.76, 0.76)], stroke);
+            painter.line_segment([p(0.76, 0.24), p(0.24, 0.76)], stroke);
         }
         Icon::Download => {
             painter.line_segment([p(0.50, 0.16), p(0.50, 0.66)], stroke);
@@ -293,7 +292,7 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([p(0.62, 0.16), p(0.84, 0.16)], stroke);
             painter.line_segment([p(0.84, 0.16), p(0.84, 0.38)], stroke);
         }
-        Icon::VolumeOn | Icon::VolumeOff => {
+        Icon::VolumeOn => {
             let spk = vec![
                 p(0.14, 0.38),
                 p(0.32, 0.38),
@@ -303,13 +302,42 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 p(0.14, 0.62),
             ];
             painter.add(egui::Shape::closed_line(spk, stroke));
-            if icon == Icon::VolumeOn {
-                draw_arc(painter, p(0.56, 0.50), s * 0.18, -0.35 * PI, 0.35 * PI, stroke);
-                draw_arc(painter, p(0.56, 0.50), s * 0.30, -0.38 * PI, 0.38 * PI, stroke);
-            } else {
-                painter.line_segment([p(0.64, 0.38), p(0.86, 0.62)], stroke);
-                painter.line_segment([p(0.86, 0.38), p(0.64, 0.62)], stroke);
+            draw_arc(painter, p(0.56, 0.50), s * 0.18, -0.35 * PI, 0.35 * PI, stroke);
+            draw_arc(painter, p(0.56, 0.50), s * 0.30, -0.38 * PI, 0.38 * PI, stroke);
+        }
+        Icon::VolumeOff => {
+            let spk = vec![
+                p(0.14, 0.38),
+                p(0.32, 0.38),
+                p(0.52, 0.20),
+                p(0.52, 0.80),
+                p(0.32, 0.62),
+                p(0.14, 0.62),
+            ];
+            painter.add(egui::Shape::closed_line(spk, stroke));
+            painter.line_segment([p(0.64, 0.38), p(0.86, 0.62)], stroke);
+            painter.line_segment([p(0.86, 0.38), p(0.64, 0.62)], stroke);
+        }
+        Icon::Star | Icon::StarFilled => {
+            let center = p(0.50, 0.50);
+            let pts: Vec<Pos2> = (0..10)
+                .map(|i| {
+                    let angle = -PI * 0.5 + (i as f32) * (PI / 5.0);
+                    let r = if i % 2 == 0 { s * 0.42 } else { s * 0.18 };
+                    Pos2::new(center.x + angle.cos() * r, center.y + angle.sin() * r)
+                })
+                .collect();
+            if icon == Icon::StarFilled {
+                for (i, &pt) in pts.iter().enumerate() {
+                    let next = pts[(i + 1) % pts.len()];
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![center, pt, next],
+                        color,
+                        Stroke::NONE,
+                    ));
+                }
             }
+            painter.add(egui::Shape::closed_line(pts, stroke));
         }
         Icon::Fullscreen => {
             for (ax, ay, bx, by, cx, cy) in [

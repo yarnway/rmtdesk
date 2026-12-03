@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
@@ -57,9 +58,9 @@ impl ConnectAuthMode {
 
     pub fn desc_zh(self) -> &'static str {
         match self {
-            Self::CodeOnly => "对方输入有效验证码即可直接连接本设备",
-            Self::ManualConfirmOnly => "对方输入设备 ID 发起请求后，由本机弹窗手动同意",
-            Self::CodeAndManualConfirm => "验证有效验证码后，仍需在本机弹窗手动点击同意",
+            Self::CodeOnly => "输入有效验证码即可连接",
+            Self::ManualConfirmOnly => "收到请求后在本机同意",
+            Self::CodeAndManualConfirm => "先验证验证码，再由本机同意",
         }
     }
 
@@ -184,17 +185,19 @@ pub fn parse_invite_text(text: &str) -> Option<(DeviceId, String)> {
         .or_else(|| trimmed.strip_prefix("rmtdesk"))
         .or_else(|| trimmed.strip_prefix("RMTDESK"))?
         .trim();
-    let tokens: Vec<&str> = rest.split_whitespace().collect();
-    if tokens.len() < 2 {
+    let (id_part, code) = rest.rsplit_once(char::is_whitespace)?;
+    let code_chars = code.chars().count();
+    if !(6..=32).contains(&code_chars) || code.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
-    let code = *tokens.last()?;
-    if code.len() < 6 || code.len() > 32 {
-        return None;
-    }
-    let id_part = tokens[..tokens.len() - 1].join("");
-    let id = DeviceId::parse_flexible(&id_part).ok()?;
+    let id = DeviceId::parse_flexible(id_part).ok()?;
     Some((id, code.to_string()))
+}
+
+fn constant_time_secret_eq(expected: &[u8], actual: &[u8]) -> bool {
+    let expected_hash: [u8; 32] = Sha256::digest(expected).into();
+    let actual_hash: [u8; 32] = Sha256::digest(actual).into();
+    bool::from(expected_hash.ct_eq(&actual_hash))
 }
 
 /// Host-side authenticator enforcing remote assist toggle, connection auth mode, code kind, and rate limiting.
@@ -229,6 +232,9 @@ impl InviteManager {
 
     pub fn set_allow_remote_assist(&mut self, allow: bool) {
         self.allow_remote_assist = allow;
+        if !allow {
+            self.reconnect_token = None;
+        }
     }
 
     pub fn allow_remote_assist(&self) -> bool {
@@ -238,6 +244,9 @@ impl InviteManager {
     pub fn set_auth_policy(&mut self, mode: ConnectAuthMode, code_kind: CodeVerificationKind) {
         self.auth_mode = mode;
         self.code_kind = code_kind;
+        if mode == ConnectAuthMode::ManualConfirmOnly {
+            self.reconnect_token = None;
+        }
     }
 
     pub fn auth_mode(&self) -> ConnectAuthMode {
@@ -272,14 +281,50 @@ impl InviteManager {
         self.reconnect_token = None;
     }
 
-    /// Refreshes the active reconnect token's TTL when a session drops unexpectedly.
-    pub fn extend_reconnect_window(&mut self) {
+    /// Clears the stored reconnect token only if it matches `token`.
+    pub fn clear_reconnect_token_if(&mut self, token: &[u8; 32]) {
+        if let Some(ref rt) = self.reconnect_token {
+            if bool::from(rt.token.ct_eq(token)) {
+                self.reconnect_token = None;
+            }
+        }
+    }
+
+    /// Refreshes the active reconnect token's TTL during an ongoing session if it matches `token`.
+    pub fn refresh_reconnect_token(&mut self, token: &[u8; 32]) {
         if let Some(ref mut rt) = self.reconnect_token {
+            if bool::from(rt.token.ct_eq(token)) {
+                rt.expires_at = Instant::now() + RECONNECT_TOKEN_TTL;
+            }
+        }
+    }
+
+    /// Refreshes the active reconnect token's TTL when a session drops unexpectedly.
+    pub fn extend_reconnect_window(&mut self, grant: ReconnectGrant) {
+        if let Some(ref mut rt) = self.reconnect_token {
+            rt.grant = grant;
             rt.expires_at = Instant::now() + RECONNECT_TOKEN_TTL;
         }
     }
 
+    /// Refreshes the stored reconnect token only if it matches `token`.
+    pub fn extend_reconnect_window_if(&mut self, token: &[u8; 32], grant: ReconnectGrant) {
+        if let Some(ref mut rt) = self.reconnect_token {
+            if bool::from(rt.token.ct_eq(token)) {
+                rt.grant = grant;
+                rt.expires_at = Instant::now() + RECONNECT_TOKEN_TTL;
+            }
+        }
+    }
+
     pub fn verify_reconnect_token(&mut self, submitted: &[u8; 32]) -> Option<ReconnectGrant> {
+        if !self.allow_remote_assist {
+            return None;
+        }
+        self.prune_failures();
+        if self.failures.len() >= RATE_LIMIT_MAX_FAILURES {
+            return None;
+        }
         let stored = self.reconnect_token.as_ref()?;
         if Instant::now() >= stored.expires_at {
             self.reconnect_token = None;
@@ -292,6 +337,7 @@ impl InviteManager {
             }
             Some(grant)
         } else {
+            self.failures.push(Instant::now());
             None
         }
     }
@@ -307,7 +353,10 @@ impl InviteManager {
     pub fn set_permanent_code(&mut self, code: Option<String>) {
         self.permanent_code = code.and_then(|p| {
             let trimmed = p.trim().to_string();
-            if (6..=32).contains(&trimmed.len()) {
+            let char_count = trimmed.chars().count();
+            if (6..=32).contains(&char_count)
+                && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
                 Some(trimmed)
             } else {
                 None
@@ -354,7 +403,7 @@ impl InviteManager {
                     had_expired = true;
                 } else {
                     let expected = inv.code.as_bytes();
-                    if expected.len() == actual.len() && bool::from(expected.ct_eq(actual)) {
+                    if constant_time_secret_eq(expected, actual) {
                         self.active = None;
                         return Ok(AuthGrantKind::OneTimeCode { auto_accept });
                     }
@@ -365,7 +414,7 @@ impl InviteManager {
         if check_perm {
             if let Some(ref pwd) = self.permanent_code {
                 let expected = pwd.as_bytes();
-                if expected.len() == actual.len() && bool::from(expected.ct_eq(actual)) {
+                if constant_time_secret_eq(expected, actual) {
                     return Ok(AuthGrantKind::PermanentCode { auto_accept });
                 }
             }

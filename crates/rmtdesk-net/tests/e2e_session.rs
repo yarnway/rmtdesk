@@ -5,8 +5,8 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch, Mutex};
 use rmtdesk_net::file_transfer::{compute_file_sha256, TransferStatus};
 use rmtdesk_net::session_mgr::{
-    run_host_session, start_viewer_session, AudioSource, CaptureSource, HostControlCmd, HostEvent,
-    HostSessionConfig, ViewerCmd, ViewerPhase,
+    run_host_session, start_viewer_session, start_viewer_session_with_audio, AudioSource, CaptureSource, HostControlCmd, HostEvent,
+    HostSessionConfig, ViewerAudioOptions, ViewerCmd, ViewerPhase,
 };
 use rmtdesk_net::signaling_client::{SignalingClient, SignalingStatus};
 use rmtdesk_proto::identity::DeviceIdentity;
@@ -147,13 +147,13 @@ async fn e2e_direct_p2p_hw_h264_audio_file_transfer_and_seamless_reconnect() {
     .expect("wrong code should be rejected promptly");
 
     // 2. Valid Device ID + 8-digit code -> Direct UDP P2P + NVIDIA HW H.264 + Audio + Input + File Transfer
-    let mut viewer = start_viewer_session(
+    let mut viewer = start_viewer_session_with_audio(
         Arc::clone(&viewer_sig),
         host_id.device_id(),
         valid_code.clone(),
         QualityPreset::Balanced,
         TransportPreference::AutoDirectFirst,
-        false,
+        ViewerAudioOptions { play_to_os: false, enabled: false },
     );
 
     let initial_stats = tokio::time::timeout(Duration::from_secs(12), async {
@@ -190,6 +190,14 @@ async fn e2e_direct_p2p_hw_h264_audio_file_transfer_and_seamless_reconnect() {
     .expect("viewer must receive decoded H.264 RGBA frame");
     assert_eq!(first_frame.width, 1280);
     assert_eq!(first_frame.height, 720);
+
+    // Give the synthetic audio source time to send packets if the host started it.
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let ViewerPhase::Streaming(muted_stats) = viewer.phase_rx.borrow().clone() else {
+        panic!("expected video to remain active with audio muted");
+    };
+    assert_eq!(muted_stats.audio_packets_received, 0);
+    viewer.set_audio_enabled(true);
 
     // Verify stereo ADPCM audio packets arrive concurrently with video
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -326,6 +334,19 @@ async fn e2e_direct_p2p_hw_h264_audio_file_transfer_and_seamless_reconnect() {
     .await
     .expect("video must resume decoding after seamless reconnect");
 
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ViewerPhase::Streaming(stats) = viewer.phase_rx.borrow().clone() {
+                if stats.reconnect_count == 1 && stats.audio_packets_received >= 3 {
+                    return;
+                }
+            }
+            viewer.phase_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("audio opt-in should survive automatic reconnect");
+
     // Live quality switch to Fast
     viewer
         .cmd_tx
@@ -418,11 +439,15 @@ async fn e2e_udp_relay_and_tcp_relay_tiers_and_unattended_password() {
 
     let host_id_c = Arc::clone(&host_id);
     let invites_c = Arc::clone(&invites);
+    let transfer_fixture = tempfile::tempdir().unwrap();
+    let receive_dir = transfer_fixture.path().join("received");
+    let host_receive_dir = receive_dir.clone();
     tokio::spawn(async move {
         let mut keep_ctrl_txs = Vec::new();
         while let Some(pair) = host_incoming.recv().await {
             let id = Arc::clone(&host_id_c);
             let inv = Arc::clone(&invites_c);
+            let receive_dir = host_receive_dir.clone();
             let (ev_tx, _ev_rx) = mpsc::channel::<HostEvent>(16);
             let (ctrl_tx, ctrl_rx) = mpsc::channel::<HostControlCmd>(16);
             keep_ctrl_txs.push(ctrl_tx);
@@ -437,7 +462,7 @@ async fn e2e_udp_relay_and_tcp_relay_tiers_and_unattended_password() {
                             height: 360,
                         },
                         audio_source: AudioSource::Disabled,
-                        file_receive_dir: watch::channel(std::env::temp_dir()).1,
+                        file_receive_dir: watch::channel(receive_dir).1,
                         auto_clipboard: false,
                         allow_file_transfer: true,
                         auto_accept: false,
@@ -493,6 +518,40 @@ async fn e2e_udp_relay_and_tcp_relay_tiers_and_unattended_password() {
         .expect("should decode H.264 frame over relay");
         assert_eq!(frame.width, 640);
         assert_eq!(frame.height, 360);
+
+        if expected_kind == ActiveTransportKind::TcpRelay {
+            let first = transfer_fixture.path().join("interrupted.bin");
+            std::fs::File::create(&first)
+                .unwrap()
+                .set_len(32 * 1024 * 1024)
+                .unwrap();
+            viewer.cmd_tx.send(ViewerCmd::SendFile(first)).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(12), async {
+                viewer.transfer_rx.wait_for(|p| {
+                    p.as_ref().is_some_and(|p| {
+                        p.file_name == "interrupted.bin"
+                            && p.transferred_bytes > 0
+                            && matches!(p.status, TransferStatus::Transferring)
+                    })
+                }).await.unwrap()
+            }).await.expect("first TCP transfer should begin");
+
+            let second = transfer_fixture.path().join("replacement.bin");
+            let contents = vec![42; 65_536];
+            std::fs::write(&second, &contents).unwrap();
+            viewer.cmd_tx.send(ViewerCmd::SendFile(second)).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(12), async {
+                viewer.transfer_rx.wait_for(|p| {
+                    p.as_ref().is_some_and(|p| {
+                        p.file_name == "replacement.bin"
+                            && matches!(p.status, TransferStatus::Completed(_))
+                    })
+                }).await.unwrap()
+            }).await.expect("replacement file should complete over the same TCP session");
+            assert_eq!(std::fs::read(receive_dir.join("replacement.bin")).unwrap(), contents);
+            assert_eq!(std::fs::read_dir(&receive_dir).unwrap().count(), 1);
+            assert!(matches!(*viewer.phase_rx.borrow(), ViewerPhase::Streaming(_)));
+        }
 
         viewer.cmd_tx.send(ViewerCmd::Disconnect).await.unwrap();
         tokio::time::sleep(Duration::from_millis(150)).await;

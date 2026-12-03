@@ -33,7 +33,7 @@ void* rmtdesk_single_instance_acquire(const char* mutex_name) {
     if (!wname) return NULL;
     MultiByteToWideChar(CP_UTF8, 0, mutex_name, -1, wname, wlen);
 
-    HANDLE h = CreateMutexW(NULL, TRUE, wname);
+    HANDLE h = CreateMutexW(NULL, FALSE, wname);
     DWORD err = GetLastError();
     free(wname);
 
@@ -47,7 +47,6 @@ void* rmtdesk_single_instance_acquire(const char* mutex_name) {
 
 void rmtdesk_single_instance_release(void* handle) {
     if (handle) {
-        ReleaseMutex((HANDLE)handle);
         CloseHandle((HANDLE)handle);
     }
 }
@@ -125,8 +124,16 @@ int32_t rmtdesk_window_post_close(const char* title_substring) {
 
 int32_t rmtdesk_open_url(const char* url_utf8) {
     if (!url_utf8 || !url_utf8[0]) return RMTDESK_ERR_INVALID_ARG;
+    for (const unsigned char* p = (const unsigned char*)url_utf8; *p; ++p) {
+        if (*p < 0x20 || *p == 0x7f) return RMTDESK_ERR_INVALID_ARG;
+    }
+    if (_strnicmp(url_utf8, "https://", 8) != 0 && _strnicmp(url_utf8, "http://", 7) != 0) {
+        return RMTDESK_ERR_INVALID_ARG;
+    }
     wchar_t wurl[1024];
-    if (MultiByteToWideChar(CP_UTF8, 0, url_utf8, -1, wurl, 1024) <= 0) return RMTDESK_ERR_INVALID_ARG;
+    int n = MultiByteToWideChar(CP_UTF8, 0, url_utf8, -1, wurl, 1024);
+    if (n <= 0) return RMTDESK_ERR_INVALID_ARG;
+    wurl[1023] = L'\0';
     INT_PTR rc = (INT_PTR)ShellExecuteW(NULL, L"open", wurl, NULL, NULL, SW_SHOWNORMAL);
     return rc > 32 ? RMTDESK_OK : RMTDESK_ERR_PLATFORM;
 }
@@ -173,7 +180,6 @@ int32_t rmtdesk_pick_folder_utf8(const char* initial_path, char* out_path, uint3
         }
     }
     if (SUCCEEDED(hr)) {
-        IFileOpenDialog_SetTitle(dialog, L"选择文件接收目录");
         wchar_t* initial = utf8_path_to_wide(initial_path);
         IShellItem* start = NULL;
         if (initial && SUCCEEDED(SHCreateItemFromParsingName(initial, NULL, &IID_IShellItem, (void**)&start))) {
@@ -203,10 +209,29 @@ int32_t rmtdesk_pick_folder_utf8(const char* initial_path, char* out_path, uint3
 int32_t rmtdesk_launch_msi_installer(const char* msi_path_utf8) {
     if (!msi_path_utf8 || !msi_path_utf8[0]) return RMTDESK_ERR_INVALID_ARG;
     wchar_t wpath[1024];
-    if (MultiByteToWideChar(CP_UTF8, 0, msi_path_utf8, -1, wpath, 1024) <= 0) return RMTDESK_ERR_INVALID_ARG;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, msi_path_utf8, -1, wpath, 1024);
+    if (n <= 0) return RMTDESK_ERR_INVALID_ARG;
+    wpath[1023] = L'\0';
+    for (const wchar_t* p = wpath; *p; ++p) {
+        if (*p == L'"' || *p < 0x20) return RMTDESK_ERR_INVALID_ARG;
+    }
+    size_t wlen = wcslen(wpath);
+    if (wlen < 4 || _wcsicmp(wpath + wlen - 4, L".msi") != 0) {
+        return RMTDESK_ERR_INVALID_ARG;
+    }
+    DWORD attrs = GetFileAttributesW(wpath);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        return RMTDESK_ERR_INVALID_ARG;
+    }
+    wchar_t sysdir[MAX_PATH];
+    UINT slen = GetSystemDirectoryW(sysdir, MAX_PATH);
+    if (slen == 0 || slen >= MAX_PATH - 16) return RMTDESK_ERR_PLATFORM;
+    wchar_t msiexec_path[MAX_PATH];
+    _snwprintf_s(msiexec_path, MAX_PATH, _TRUNCATE, L"%s\\msiexec.exe", sysdir);
+
     wchar_t params[1200];
     _snwprintf_s(params, 1200, _TRUNCATE, L"/i \"%s\" /passive /norestart", wpath);
-    INT_PTR rc = (INT_PTR)ShellExecuteW(NULL, L"open", L"msiexec.exe", params, NULL, SW_SHOWNORMAL);
+    INT_PTR rc = (INT_PTR)ShellExecuteW(NULL, L"open", msiexec_path, params, NULL, SW_SHOWNORMAL);
     return rc > 32 ? RMTDESK_OK : RMTDESK_ERR_PLATFORM;
 }
 
@@ -272,10 +297,18 @@ void rmtdesk_show_error_dialog(const char* title_utf8, const char* message_utf8)
     wchar_t wtitle[128] = L"RMTDesk";
     wchar_t wmsg[1024] = L"RMTDesk encountered an error.";
     if (title_utf8 && title_utf8[0]) {
-        MultiByteToWideChar(CP_UTF8, 0, title_utf8, -1, wtitle, 128);
+        wchar_t tmp[128];
+        if (MultiByteToWideChar(CP_UTF8, 0, title_utf8, -1, tmp, 128) > 0) {
+            tmp[127] = L'\0';
+            wcscpy_s(wtitle, 128, tmp);
+        }
     }
     if (message_utf8 && message_utf8[0]) {
-        MultiByteToWideChar(CP_UTF8, 0, message_utf8, -1, wmsg, 1024);
+        wchar_t tmp[1024];
+        if (MultiByteToWideChar(CP_UTF8, 0, message_utf8, -1, tmp, 1024) > 0) {
+            tmp[1023] = L'\0';
+            wcscpy_s(wmsg, 1024, tmp);
+        }
     }
     MessageBoxW(NULL, wmsg, wtitle, MB_OK | MB_ICONERROR | MB_TOPMOST);
 }
@@ -291,7 +324,6 @@ int32_t rmtdesk_pick_file_utf8(char* out_path, uint32_t cap) {
     ofn.nMaxFile = 1024;
     ofn.lpstrFilter = L"All Files (*.*)\0*.*\0";
     ofn.nFilterIndex = 1;
-    ofn.lpstrTitle = L"选择要发送给远端设备的文件";
     ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&ofn)) {
         return RMTDESK_ERR_NO_FRAME;

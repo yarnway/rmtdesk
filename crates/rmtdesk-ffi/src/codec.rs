@@ -59,7 +59,14 @@ impl H264Encoder {
         timestamp_100ns: i64,
         force_keyframe: bool,
     ) -> Result<EncodedFrame<'_>, FfiError> {
-        if (src_stride as usize).saturating_mul(src_height as usize) > bgra.len() {
+        let min_stride = (src_width as usize).checked_mul(4).ok_or(FfiError::InvalidArg)?;
+        if src_width == 0 || src_height == 0 || (src_stride as usize) < min_stride {
+            return Err(FfiError::InvalidArg);
+        }
+        let required_len = (src_stride as usize)
+            .checked_mul(src_height as usize)
+            .ok_or(FfiError::InvalidArg)?;
+        if required_len > bgra.len() {
             return Err(FfiError::InvalidArg);
         }
         let mut out_ptr: *mut u8 = ptr::null_mut();
@@ -80,7 +87,13 @@ impl H264Encoder {
             )
         };
         FfiError::from_code(rc)?;
-        let data = unsafe { std::slice::from_raw_parts(out_ptr, out_len as usize) };
+        let data = if out_len == 0 {
+            &[]
+        } else if out_ptr.is_null() {
+            return Err(FfiError::Codec(-4));
+        } else {
+            unsafe { std::slice::from_raw_parts(out_ptr, out_len as usize) }
+        };
         Ok(EncodedFrame {
             data,
             is_keyframe: out_key != 0,
@@ -117,6 +130,7 @@ impl H264Decoder {
         if h264_annexb.is_empty() {
             return Err(FfiError::InvalidArg);
         }
+        let input_len = u32::try_from(h264_annexb.len()).map_err(|_| FfiError::InvalidArg)?;
         let mut out_ptr: *mut u8 = ptr::null_mut();
         let mut width = 0u32;
         let mut height = 0u32;
@@ -124,7 +138,7 @@ impl H264Decoder {
             sys::rmtdesk_h264_decoder_decode_rgba(
                 self.raw,
                 h264_annexb.as_ptr(),
-                h264_annexb.len() as u32,
+                input_len,
                 timestamp_100ns,
                 &mut out_ptr,
                 &mut width,
@@ -132,8 +146,17 @@ impl H264Decoder {
             )
         };
         FfiError::from_code(rc)?;
-        let len = (width as usize) * (height as usize) * 4;
-        let rgba = unsafe { std::slice::from_raw_parts(out_ptr, len) };
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(FfiError::Codec(-4))?;
+        let rgba = if len == 0 {
+            &[]
+        } else if out_ptr.is_null() {
+            return Err(FfiError::Codec(-4));
+        } else {
+            unsafe { std::slice::from_raw_parts(out_ptr, len) }
+        };
         Ok(DecodedRgbaFrame {
             rgba,
             width,

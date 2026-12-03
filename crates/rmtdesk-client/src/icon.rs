@@ -1,6 +1,6 @@
 use egui::IconData;
 
-/// Generates a crisp 64x64 RGBA application icon (modern obsidian rounded badge with dual-screen emerald emblem).
+/// Generates a crisp 64x64 RGBA application icon (Midnight Slate & Cobalt dual-screen emblem).
 pub fn build_app_icon() -> IconData {
     const SIZE: usize = 64;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
@@ -38,7 +38,7 @@ pub fn build_app_icon() -> IconData {
                     255,
                 ];
                 let border = if dist >= r - 2.0 {
-                    [16, 185, 129, 255]
+                    [52, 91, 211, 255]
                 } else {
                     bg
                 };
@@ -47,22 +47,22 @@ pub fn build_app_icon() -> IconData {
         }
     }
 
-    // 2. Secondary back monitor silhouette (top-right, sky accent)
-    fill_rect(&mut rgba, 24, 13, 52, 34, [56, 189, 248, 255]);
+    // 2. Secondary back monitor silhouette (top-right, soft cobalt highlight)
+    fill_rect(&mut rgba, 24, 13, 52, 34, [147, 197, 253, 255]);
     fill_rect(&mut rgba, 27, 16, 49, 31, [15, 29, 44, 255]);
 
-    // 3. Primary front monitor frame (bottom-left, emerald accent)
-    fill_rect(&mut rgba, 11, 21, 44, 44, [16, 185, 129, 255]);
+    // 3. Primary front monitor frame (bottom-left, cobalt accent)
+    fill_rect(&mut rgba, 11, 21, 44, 44, [52, 91, 211, 255]);
     fill_rect(&mut rgba, 14, 24, 41, 41, [11, 22, 34, 255]);
 
     // 4. Inner bright screen bars (suggesting fast live desktop stream)
-    fill_rect(&mut rgba, 17, 27, 38, 30, [52, 211, 153, 255]);
-    fill_rect(&mut rgba, 17, 33, 29, 38, [56, 189, 248, 220]);
-    fill_rect(&mut rgba, 31, 33, 38, 38, [167, 243, 208, 200]);
+    fill_rect(&mut rgba, 17, 27, 38, 30, [96, 165, 250, 255]);
+    fill_rect(&mut rgba, 17, 33, 29, 38, [147, 197, 253, 220]);
+    fill_rect(&mut rgba, 31, 33, 38, 38, [191, 219, 254, 200]);
 
     // 5. Monitor stand & base
-    fill_rect(&mut rgba, 25, 44, 30, 49, [16, 185, 129, 255]);
-    fill_rect(&mut rgba, 19, 49, 36, 52, [52, 211, 153, 255]);
+    fill_rect(&mut rgba, 25, 44, 30, 49, [52, 91, 211, 255]);
+    fill_rect(&mut rgba, 19, 49, 36, 52, [96, 165, 250, 255]);
 
     IconData {
         rgba,

@@ -32,9 +32,13 @@ impl EphemeralKeyPair {
         }
     }
 
-    pub fn diffie_hellman(&self, peer_public: &[u8; 32]) -> [u8; 32] {
+    pub fn diffie_hellman(&self, peer_public: &[u8; 32]) -> Result<[u8; 32], ProtoError> {
         let peer = X25519PublicKey::from(*peer_public);
-        self.secret.diffie_hellman(&peer).to_bytes()
+        let shared = self.secret.diffie_hellman(&peer);
+        if !shared.was_contributory() {
+            return Err(ProtoError::InvalidPublicKey);
+        }
+        Ok(shared.to_bytes())
     }
 }
 
@@ -56,54 +60,96 @@ pub fn build_handshake_transcript(
     buf
 }
 
-/// 64-packet sliding window anti-replay filter (supports out-of-order UDP datagrams safely).
-#[derive(Default)]
+const REPLAY_WINDOW_SIZE: usize = 8192;
+
+/// A delayed reliable control message can arrive after hundreds of media messages.
+/// Remember exact authenticated sequences so the larger window still rejects repeats.
 struct ReplayWindow {
     highest: u64,
-    initialized: bool,
-    bitmap: u64,
+    seen: Box<[u64; REPLAY_WINDOW_SIZE]>,
+}
+
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self {
+            highest: 0,
+            seen: Box::new([0; REPLAY_WINDOW_SIZE]),
+        }
+    }
 }
 
 impl ReplayWindow {
     fn check_and_mark(&mut self, seq: u64) -> bool {
-        if !self.initialized {
-            self.initialized = true;
-            self.highest = seq;
-            self.bitmap = 1;
-            return true;
+        if seq == 0 || self.highest.saturating_sub(seq) >= REPLAY_WINDOW_SIZE as u64 {
+            return false;
         }
-        if seq > self.highest {
-            let shift = seq - self.highest;
-            if shift >= 64 {
-                self.bitmap = 1;
-            } else {
-                self.bitmap = (self.bitmap << shift) | 1;
-            }
-            self.highest = seq;
-            true
-        } else {
-            let diff = self.highest - seq;
-            if diff >= 64 {
-                return false;
-            }
-            let mask = 1u64 << diff;
-            if (self.bitmap & mask) != 0 {
-                return false;
-            }
-            self.bitmap |= mask;
-            true
+        let slot = &mut self.seen[(seq % REPLAY_WINDOW_SIZE as u64) as usize];
+        if *slot == seq {
+            return false;
         }
+        *slot = seq;
+        self.highest = self.highest.max(seq);
+        true
+    }
+}
+
+/// Directional ChaCha20-Poly1305 encryption half.
+pub struct TxCipher {
+    tx: ChaCha20Poly1305,
+    tx_dir: u8,
+    tx_seq: u64,
+}
+
+impl TxCipher {
+    pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, ProtoError> {
+        let seq = self.tx_seq;
+        self.tx_seq = self.tx_seq.checked_add(1).ok_or(ProtoError::EncryptError)?;
+        let nonce_bytes = SessionCipher::make_nonce(self.tx_dir, seq);
+        let ct = self
+            .tx
+            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+            .map_err(|_| ProtoError::EncryptError)?;
+        let mut out = Vec::with_capacity(8 + ct.len());
+        out.extend_from_slice(&seq.to_le_bytes());
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+}
+
+/// Directional ChaCha20-Poly1305 decryption & anti-replay half.
+pub struct RxCipher {
+    rx: ChaCha20Poly1305,
+    rx_dir: u8,
+    rx_window: ReplayWindow,
+}
+
+impl RxCipher {
+    pub fn open(&mut self, packet: &[u8]) -> Result<Vec<u8>, ProtoError> {
+        if packet.len() < 8 + 16 {
+            return Err(ProtoError::DecryptError);
+        }
+        let mut seq_bytes = [0u8; 8];
+        seq_bytes.copy_from_slice(&packet[..8]);
+        let seq = u64::from_le_bytes(seq_bytes);
+
+        let nonce_bytes = SessionCipher::make_nonce(self.rx_dir, seq);
+        let pt = self
+            .rx
+            .decrypt(Nonce::from_slice(&nonce_bytes), &packet[8..])
+            .map_err(|_| ProtoError::DecryptError)?;
+
+        // Update replay window ONLY after Poly1305 authentication succeeds!
+        if !self.rx_window.check_and_mark(seq) {
+            return Err(ProtoError::ReplayDetected(seq));
+        }
+        Ok(pt)
     }
 }
 
 /// Authenticated directional ChaCha20-Poly1305 session cipher with anti-replay protection.
 pub struct SessionCipher {
-    tx: ChaCha20Poly1305,
-    rx: ChaCha20Poly1305,
-    tx_dir: u8,
-    rx_dir: u8,
-    tx_seq: u64,
-    rx_window: ReplayWindow,
+    tx: TxCipher,
+    rx: RxCipher,
 }
 
 impl SessionCipher {
@@ -132,13 +178,21 @@ impl SessionCipher {
         };
 
         Self {
-            tx: ChaCha20Poly1305::new(Key::from_slice(&tx_key)),
-            rx: ChaCha20Poly1305::new(Key::from_slice(&rx_key)),
-            tx_dir,
-            rx_dir,
-            tx_seq: 1,
-            rx_window: ReplayWindow::default(),
+            tx: TxCipher {
+                tx: ChaCha20Poly1305::new(Key::from_slice(&tx_key)),
+                tx_dir,
+                tx_seq: 1,
+            },
+            rx: RxCipher {
+                rx: ChaCha20Poly1305::new(Key::from_slice(&rx_key)),
+                rx_dir,
+                rx_window: ReplayWindow::default(),
+            },
         }
+    }
+
+    pub fn into_split(self) -> (TxCipher, RxCipher) {
+        (self.tx, self.rx)
     }
 
     fn make_nonce(dir: u8, seq: u64) -> [u8; 12] {
@@ -150,38 +204,52 @@ impl SessionCipher {
 
     /// Encrypts plaintext into `[seq: u64 LE][ciphertext + 16-byte Poly1305 tag]`.
     pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, ProtoError> {
-        let seq = self.tx_seq;
-        self.tx_seq = self.tx_seq.checked_add(1).ok_or(ProtoError::EncryptError)?;
-        let nonce_bytes = Self::make_nonce(self.tx_dir, seq);
-        let ct = self
-            .tx
-            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
-            .map_err(|_| ProtoError::EncryptError)?;
-        let mut out = Vec::with_capacity(8 + ct.len());
-        out.extend_from_slice(&seq.to_le_bytes());
-        out.extend_from_slice(&ct);
-        Ok(out)
+        self.tx.seal(plaintext)
     }
 
     /// Decrypts `[seq: u64 LE][ciphertext + tag]` and enforces anti-replay protection.
     pub fn open(&mut self, packet: &[u8]) -> Result<Vec<u8>, ProtoError> {
-        if packet.len() < 8 + 16 {
-            return Err(ProtoError::DecryptError);
-        }
-        let mut seq_bytes = [0u8; 8];
-        seq_bytes.copy_from_slice(&packet[..8]);
-        let seq = u64::from_le_bytes(seq_bytes);
+        self.rx.open(packet)
+    }
+}
 
-        let nonce_bytes = Self::make_nonce(self.rx_dir, seq);
-        let pt = self
-            .rx
-            .decrypt(Nonce::from_slice(&nonce_bytes), &packet[8..])
-            .map_err(|_| ProtoError::DecryptError)?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        // Update replay window ONLY after Poly1305 authentication succeeds!
-        if !self.rx_window.check_and_mark(seq) {
-            return Err(ProtoError::ReplayDetected(seq));
+    #[test]
+    fn delayed_authenticated_control_is_delivered_once_after_media_burst() {
+        let shared = [1u8; 32];
+        let viewer_nonce = [2u8; 32];
+        let host_nonce = [3u8; 32];
+        let mut sender = SessionCipher::derive(&shared, &viewer_nonce, &host_nonce, true);
+        let mut receiver = SessionCipher::derive(&shared, &viewer_nonce, &host_nonce, false);
+        let delayed = sender.seal(b"heartbeat").unwrap();
+        for _ in 0..300 {
+            receiver.open(&sender.seal(b"media").unwrap()).unwrap();
         }
-        Ok(pt)
+        assert_eq!(receiver.open(&delayed).unwrap(), b"heartbeat");
+        assert!(matches!(receiver.open(&delayed), Err(ProtoError::ReplayDetected(1))));
+    }
+
+    #[test]
+    fn evicting_a_slot_does_not_accept_old_sequences() {
+        let mut window = ReplayWindow::default();
+        assert!(window.check_and_mark(1));
+        assert!(window.check_and_mark(2));
+        assert!(window.check_and_mark(REPLAY_WINDOW_SIZE as u64 + 1));
+        assert!(!window.check_and_mark(1));
+        assert!(!window.check_and_mark(2));
+        assert!(window.check_and_mark(3));
+    }
+
+    #[test]
+    fn rejects_non_contributory_low_order_x25519_key() {
+        let eph = EphemeralKeyPair::generate();
+        let all_zero = [0u8; 32];
+        assert!(matches!(
+            eph.diffie_hellman(&all_zero),
+            Err(ProtoError::InvalidPublicKey)
+        ));
     }
 }

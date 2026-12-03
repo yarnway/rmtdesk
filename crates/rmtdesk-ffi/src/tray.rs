@@ -15,14 +15,16 @@ extern "C" fn tray_trampoline(event_id: i32, user_data: *mut c_void) {
     if user_data.is_null() {
         return;
     }
-    let handler = unsafe { &*(user_data as *const BoxedTrayHandler) };
-    let ev = match event_id {
-        sys::RMTDESK_TRAY_EVENT_SHOW => TrayEvent::ShowMainWindow,
-        sys::RMTDESK_TRAY_EVENT_COPY_ID => TrayEvent::CopyDeviceId,
-        sys::RMTDESK_TRAY_EVENT_QUIT => TrayEvent::QuitApp,
-        _ => return,
-    };
-    handler(ev);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let handler = unsafe { &*(user_data as *const BoxedTrayHandler) };
+        let ev = match event_id {
+            sys::RMTDESK_TRAY_EVENT_SHOW => TrayEvent::ShowMainWindow,
+            sys::RMTDESK_TRAY_EVENT_COPY_ID => TrayEvent::CopyDeviceId,
+            sys::RMTDESK_TRAY_EVENT_QUIT => TrayEvent::QuitApp,
+            _ => return,
+        };
+        handler(ev);
+    }));
 }
 
 pub struct SystemTray {
@@ -37,6 +39,15 @@ impl SystemTray {
     where
         F: Fn(TrayEvent) + Send + Sync + 'static,
     {
+        if icon_size == 0 || icon_size > 256 {
+            return None;
+        }
+        let needed = (icon_size as usize)
+            .checked_mul(icon_size as usize)?
+            .checked_mul(4)?;
+        if icon_rgba.len() < needed {
+            return None;
+        }
         let c_tip = CString::new(tooltip).ok()?;
         let boxed: Box<BoxedTrayHandler> = Box::new(Box::new(on_event));
         let handler_ptr = Box::into_raw(boxed);
@@ -62,6 +73,21 @@ impl SystemTray {
     pub fn set_tooltip(&self, tooltip: &str) {
         if let Ok(c_tip) = CString::new(tooltip) {
             unsafe { sys::rmtdesk_tray_set_tooltip(self.raw, c_tip.as_ptr()) };
+        }
+    }
+
+    pub fn set_menu_labels(&self, open: &str, copy_id: &str, quit: &str) {
+        if let (Ok(open), Ok(copy_id), Ok(quit)) =
+            (CString::new(open), CString::new(copy_id), CString::new(quit))
+        {
+            unsafe {
+                sys::rmtdesk_tray_set_menu_labels(
+                    self.raw,
+                    open.as_ptr(),
+                    copy_id.as_ptr(),
+                    quit.as_ptr(),
+                );
+            }
         }
     }
 }

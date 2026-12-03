@@ -89,6 +89,7 @@ extern "C" {
     pub fn rmtdesk_capture_frame(
         cap: *mut RmtdeskCapturer,
         timeout_ms: u32,
+        refresh_if_idle: i32,
         out_bgra: *mut *mut u8,
         out_width: *mut u32,
         out_height: *mut u32,
@@ -197,17 +198,26 @@ extern "C" {
         user_data: *mut c_void,
     ) -> *mut RmtdeskTray;
     pub fn rmtdesk_tray_set_tooltip(tray: *mut RmtdeskTray, tooltip_utf8: *const c_char);
+    pub fn rmtdesk_tray_set_menu_labels(
+        tray: *mut RmtdeskTray,
+        open: *const c_char,
+        copy_id: *const c_char,
+        quit: *const c_char,
+    );
     pub fn rmtdesk_tray_destroy(tray: *mut RmtdeskTray);
 
+    pub fn rmtdesk_system_http_proxy(url_utf8: *const c_char, out_proxy: *mut *mut c_char) -> i32;
     pub fn rmtdesk_http_get_utf8(
         url_utf8: *const c_char,
         user_agent_utf8: *const c_char,
+        use_system_proxy: i32,
         out_body: *mut *mut c_char,
         out_len: *mut u32,
     ) -> i32;
     pub fn rmtdesk_http_download_file(
         url_utf8: *const c_char,
         user_agent_utf8: *const c_char,
+        use_system_proxy: i32,
         dest_path_utf8: *const c_char,
         progress_cb: Option<RmtdeskDownloadProgressCb>,
         user_data: *mut c_void,

@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
 use rmtdesk_proto::signaling::{unwrap_udp_relay, wrap_udp_relay};
+use rmtdesk_proto::MAX_FRAME_LEN;
 
 use crate::fec::{encode_frame_with_fec, FecReassembler, VideoDataShard, VideoParityShard};
 use crate::NetError;
@@ -20,6 +21,10 @@ pub const PKT_PUNCH: u8 = 0x05;
 
 const RELIABLE_CHUNK_SIZE: usize = 1100;
 const RETRANSMIT_INTERVAL: Duration = Duration::from_millis(30);
+const RELIABLE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const RELIABLE_PACKET_LIMIT: usize = 8192;
+const MAX_RELIABLE_FRAGS: u16 = (MAX_FRAME_LEN / RELIABLE_CHUNK_SIZE + 2) as u16;
+const MAX_RELIABLE_WINDOW: u32 = 64;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
 const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(18);
 
@@ -112,7 +117,8 @@ pub struct UdpIncoming {
 }
 
 struct PendingReliable {
-    packet: Vec<u8>,
+    packet: Arc<[u8]>,
+    first_sent: Instant,
     last_sent: Instant,
     retries: u32,
 }
@@ -121,6 +127,7 @@ struct ReliableAssembler {
     total: u16,
     parts: Vec<Option<Vec<u8>>>,
     filled: usize,
+    total_bytes: usize,
 }
 
 #[derive(Clone)]
@@ -129,6 +136,7 @@ pub struct UdpSender {
     route: UdpRoute,
     reliable_tx_state: Arc<Mutex<ReliableTxState>>,
     next_video_frame_id: Arc<AtomicU64>,
+    shutdown: watch::Sender<bool>,
 }
 
 struct ReliableTxState {
@@ -139,6 +147,9 @@ struct ReliableTxState {
 
 impl UdpSender {
     pub async fn send_reliable(&self, payload: &[u8]) -> Result<(), NetError> {
+        if *self.shutdown.borrow() {
+            return Err(udp_closed());
+        }
         let chunks: Vec<&[u8]> = if payload.is_empty() {
             vec![&[]]
         } else {
@@ -147,8 +158,13 @@ impl UdpSender {
         let total = chunks.len() as u16;
 
         let mut packets = Vec::with_capacity(chunks.len());
+        let now = Instant::now();
         {
             let mut st = self.reliable_tx_state.lock().await;
+            if st.in_flight.len() + chunks.len() > RELIABLE_PACKET_LIMIT {
+                self.shutdown.send_replace(true);
+                return Err(udp_closed());
+            }
             let msg_id = st.next_msg_id;
             st.next_msg_id = st.next_msg_id.wrapping_add(1);
             for (idx, chunk) in chunks.iter().enumerate() {
@@ -164,12 +180,13 @@ impl UdpSender {
                 pkt.extend_from_slice(&total.to_le_bytes());
                 pkt.extend_from_slice(chunk);
 
-                let wire = self.route.wrap(&pkt);
+                let wire: Arc<[u8]> = self.route.wrap(&pkt).into();
                 st.in_flight.insert(
                     seq,
                     PendingReliable {
-                        packet: wire.clone(),
-                        last_sent: Instant::now(),
+                        packet: Arc::clone(&wire),
+                        first_sent: now,
+                        last_sent: now,
                         retries: 0,
                     },
                 );
@@ -179,23 +196,29 @@ impl UdpSender {
 
         let dst = self.route.target_addr();
         for wire in packets {
-            let _ = self.socket.send_to(&wire, dst).await;
+            if let Err(error) = self.socket.send_to(&wire, dst).await {
+                self.shutdown.send_replace(true);
+                return Err(error.into());
+            }
         }
         Ok(())
     }
 
     pub async fn send_video(&self, encrypted_frame: &[u8], fec_group_size: u8) -> Result<(), NetError> {
+        if *self.shutdown.borrow() {
+            return Err(udp_closed());
+        }
         let frame_id = self.next_video_frame_id.fetch_add(1, Ordering::Relaxed) as u32;
         let (data_shards, parity_shards) =
             encode_frame_with_fec(frame_id, encrypted_frame, fec_group_size);
         let dst = self.route.target_addr();
 
         for (idx, shard) in data_shards.into_iter().enumerate() {
-            // [0x03][frame_id:4][group_id:1][shard_in_group:1][group_data_cnt:1][global_idx:2][total_shards:2][data]
-            let mut pkt = Vec::with_capacity(12 + shard.payload.len());
+            // [0x03][frame_id:4][group_id:2][shard_in_group:1][group_data_cnt:1][global_idx:2][total_shards:2][data]
+            let mut pkt = Vec::with_capacity(13 + shard.payload.len());
             pkt.push(PKT_VIDEO_DATA);
             pkt.extend_from_slice(&shard.frame_id.to_le_bytes());
-            pkt.push(shard.group_id);
+            pkt.extend_from_slice(&shard.group_id.to_le_bytes());
             pkt.push(shard.shard_in_group);
             pkt.push(shard.group_data_count);
             pkt.extend_from_slice(&shard.global_shard_idx.to_le_bytes());
@@ -209,11 +232,12 @@ impl UdpSender {
         }
 
         for parity in parity_shards {
-            // [0x04][frame_id:4][group_id:1][group_data_cnt:1][total_shards:2][parity_len_xor:2][parity_bytes]
-            let mut pkt = Vec::with_capacity(11 + parity.parity_bytes.len());
+            // [0x04][frame_id:4][group_id:2][group_base_idx:2][group_data_cnt:1][total_shards:2][parity_len_xor:2][parity_bytes]
+            let mut pkt = Vec::with_capacity(14 + parity.parity_bytes.len());
             pkt.push(PKT_VIDEO_PARITY);
             pkt.extend_from_slice(&parity.frame_id.to_le_bytes());
-            pkt.push(parity.group_id);
+            pkt.extend_from_slice(&parity.group_id.to_le_bytes());
+            pkt.extend_from_slice(&parity.group_base_idx.to_le_bytes());
             pkt.push(parity.group_data_count);
             pkt.extend_from_slice(&parity.total_data_shards.to_le_bytes());
             pkt.extend_from_slice(&parity.parity_len_xor.to_le_bytes());
@@ -227,7 +251,8 @@ impl UdpSender {
 
 pub struct UdpChannel {
     pub sender: UdpSender,
-    rx: mpsc::Receiver<UdpIncoming>,
+    ctrl_rx: mpsc::Receiver<Vec<u8>>,
+    video_rx: mpsc::Receiver<Vec<u8>>,
     rx_packets: Arc<AtomicU64>,
     fec_recovered: Arc<AtomicU64>,
     dropped_frames: Arc<AtomicU64>,
@@ -241,16 +266,19 @@ impl UdpChannel {
             next_msg_id: 1,
             in_flight: BTreeMap::new(),
         }));
+        let (shutdown_tx, mut shutdown_rx_r) = watch::channel(false);
+        let mut shutdown_rx_t = shutdown_tx.subscribe();
+        let shutdown_timer = shutdown_tx.clone();
         let sender = UdpSender {
             socket: Arc::clone(&socket),
             route,
             reliable_tx_state: Arc::clone(&reliable_tx_state),
             next_video_frame_id: Arc::new(AtomicU64::new(1)),
+            shutdown: shutdown_tx.clone(),
         };
 
-        let (tx_in, rx_in) = mpsc::channel::<UdpIncoming>(128);
-        let (shutdown_tx, mut shutdown_rx_r) = tokio::sync::watch::channel(false);
-        let mut shutdown_rx_t = shutdown_tx.subscribe();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(8);
 
         let rx_packets = Arc::new(AtomicU64::new(0));
         let fec_recovered = Arc::new(AtomicU64::new(0));
@@ -260,9 +288,22 @@ impl UdpChannel {
         let sock_timer = Arc::clone(&socket);
         let tx_state_timer = Arc::clone(&reliable_tx_state);
         tokio::spawn(async move {
-            let mut retx_tick = tokio::time::interval(Duration::from_millis(15));
+            let mut retx_tick = tokio::time::interval(RETRANSMIT_INTERVAL);
             let mut ka_tick = tokio::time::interval(KEEPALIVE_INTERVAL);
+            retx_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ka_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let dst = route.target_addr();
+
+            // Short startup punch-ACK burst prevents asymmetric punch drop stalling the handshake.
+            let startup_ack = route.wrap(&make_punch_packet(session_id, is_host, true));
+            for _ in 0..4 {
+                let _ = sock_timer.send_to(&startup_ack, dst).await;
+                tokio::select! {
+                    _ = shutdown_rx_t.changed() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+                }
+            }
+
             loop {
                 tokio::select! {
                     _ = shutdown_rx_t.changed() => break,
@@ -271,11 +312,18 @@ impl UdpChannel {
                         let mut to_resend = Vec::new();
                         {
                             let mut st = tx_state_timer.lock().await;
+                            if st.in_flight.values().any(|entry| now.duration_since(entry.first_sent) >= RELIABLE_SEND_TIMEOUT) {
+                                // The encrypted control stream is ordered. Continuing after losing one
+                                // reliable message would stall later input and heartbeat messages.
+                                shutdown_timer.send_replace(true);
+                                break;
+                            }
                             for entry in st.in_flight.values_mut() {
-                                if now.duration_since(entry.last_sent) >= RETRANSMIT_INTERVAL && entry.retries < 40 {
+                                let delay = RETRANSMIT_INTERVAL * (1 << entry.retries.min(3));
+                                if now.duration_since(entry.last_sent) >= delay {
                                     entry.last_sent = now;
                                     entry.retries += 1;
-                                    to_resend.push(entry.packet.clone());
+                                    to_resend.push(Arc::clone(&entry.packet));
                                 }
                             }
                         }
@@ -311,7 +359,13 @@ impl UdpChannel {
                     res = recv_fut => {
                         let (n, src) = match res {
                             Ok(Ok(v)) => v,
-                            Ok(Err(_)) => continue,
+                            Ok(Err(_)) => {
+                                if last_peer_activity.elapsed() > PEER_IDLE_TIMEOUT {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                                continue;
+                            }
                             Err(_) => {
                                 if last_peer_activity.elapsed() > PEER_IDLE_TIMEOUT {
                                     break;
@@ -357,7 +411,18 @@ impl UdpChannel {
                                 let wire_ack = route.wrap(&ack);
                                 let _ = socket.send_to(&wire_ack, dst).await;
 
-                                if msg_id < next_deliver_msg_id || frag_cnt == 0 || frag_idx >= frag_cnt as usize {
+                                let window_dist = msg_id.wrapping_sub(next_deliver_msg_id);
+                                if window_dist >= MAX_RELIABLE_WINDOW
+                                    || frag_cnt == 0
+                                    || frag_cnt > MAX_RELIABLE_FRAGS
+                                    || frag_idx >= frag_cnt as usize
+                                {
+                                    continue;
+                                }
+                                if !reliable_in.contains_key(&msg_id)
+                                    && (reliable_in.len() >= MAX_RELIABLE_WINDOW as usize
+                                        || completed_reliable.len() >= MAX_RELIABLE_WINDOW as usize)
+                                {
                                     continue;
                                 }
 
@@ -365,56 +430,70 @@ impl UdpChannel {
                                     total: frag_cnt,
                                     parts: vec![None; frag_cnt as usize],
                                     filled: 0,
+                                    total_bytes: 0,
                                 });
+                                if asm.total != frag_cnt {
+                                    continue;
+                                }
                                 if asm.parts[frag_idx].is_none() {
+                                    let next_bytes = asm.total_bytes.saturating_add(body.len());
+                                    if next_bytes > MAX_FRAME_LEN {
+                                        reliable_in.remove(&msg_id);
+                                        continue;
+                                    }
+                                    asm.total_bytes = next_bytes;
                                     asm.parts[frag_idx] = Some(body.to_vec());
                                     asm.filled += 1;
                                 }
                                 if asm.filled == asm.total as usize {
                                     if let Some(done) = reliable_in.remove(&msg_id) {
-                                        let mut full = Vec::new();
+                                        let mut full = Vec::with_capacity(done.total_bytes);
                                         for p in done.parts.into_iter().flatten() {
                                             full.extend_from_slice(&p);
                                         }
                                         completed_reliable.insert(msg_id, full);
                                         while let Some(msg) = completed_reliable.remove(&next_deliver_msg_id) {
                                             next_deliver_msg_id = next_deliver_msg_id.wrapping_add(1);
-                                            if tx_in.send(UdpIncoming { payload: msg, is_video: false }).await.is_err() {
-                                                return;
+                                            tokio::select! {
+                                                _ = shutdown_rx_r.changed() => return,
+                                                result = ctrl_tx.send(msg) => {
+                                                    if result.is_err() { return; }
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                            PKT_VIDEO_DATA if raw.len() >= 12 => {
+                            PKT_VIDEO_DATA if raw.len() >= 13 => {
                                 let shard = VideoDataShard {
                                     frame_id: u32::from_le_bytes(raw[1..5].try_into().unwrap()),
-                                    group_id: raw[5],
-                                    shard_in_group: raw[6],
-                                    group_data_count: raw[7],
-                                    global_shard_idx: u16::from_le_bytes(raw[8..10].try_into().unwrap()),
-                                    total_data_shards: u16::from_le_bytes(raw[10..12].try_into().unwrap()),
-                                    payload: raw[12..].to_vec(),
+                                    group_id: u16::from_le_bytes(raw[5..7].try_into().unwrap()),
+                                    shard_in_group: raw[7],
+                                    group_data_count: raw[8],
+                                    global_shard_idx: u16::from_le_bytes(raw[9..11].try_into().unwrap()),
+                                    total_data_shards: u16::from_le_bytes(raw[11..13].try_into().unwrap()),
+                                    payload: raw[13..].to_vec(),
                                 };
                                 if let Some((_fid, frame)) = fec_rx.push_data(shard) {
                                     fec_recovered_c.store(fec_rx.fec_recovered_packets, Ordering::Relaxed);
                                     dropped_frames_c.store(fec_rx.dropped_incomplete_frames, Ordering::Relaxed);
-                                    let _ = tx_in.try_send(UdpIncoming { payload: frame, is_video: true });
+                                    let _ = video_tx.try_send(frame);
                                 }
                             }
-                            PKT_VIDEO_PARITY if raw.len() >= 11 => {
+                            PKT_VIDEO_PARITY if raw.len() >= 14 => {
                                 let parity = VideoParityShard {
                                     frame_id: u32::from_le_bytes(raw[1..5].try_into().unwrap()),
-                                    group_id: raw[5],
-                                    group_data_count: raw[6],
-                                    total_data_shards: u16::from_le_bytes(raw[7..9].try_into().unwrap()),
-                                    parity_len_xor: u16::from_le_bytes(raw[9..11].try_into().unwrap()),
-                                    parity_bytes: raw[11..].to_vec(),
+                                    group_id: u16::from_le_bytes(raw[5..7].try_into().unwrap()),
+                                    group_base_idx: u16::from_le_bytes(raw[7..9].try_into().unwrap()),
+                                    group_data_count: raw[9],
+                                    total_data_shards: u16::from_le_bytes(raw[10..12].try_into().unwrap()),
+                                    parity_len_xor: u16::from_le_bytes(raw[12..14].try_into().unwrap()),
+                                    parity_bytes: raw[14..].to_vec(),
                                 };
                                 if let Some((_fid, frame)) = fec_rx.push_parity(parity) {
                                     fec_recovered_c.store(fec_rx.fec_recovered_packets, Ordering::Relaxed);
                                     dropped_frames_c.store(fec_rx.dropped_incomplete_frames, Ordering::Relaxed);
-                                    let _ = tx_in.try_send(UdpIncoming { payload: frame, is_video: true });
+                                    let _ = video_tx.try_send(frame);
                                 }
                             }
                             _ => {}
@@ -426,7 +505,8 @@ impl UdpChannel {
 
         Self {
             sender,
-            rx: rx_in,
+            ctrl_rx,
+            video_rx,
             rx_packets,
             fec_recovered,
             dropped_frames,
@@ -435,10 +515,15 @@ impl UdpChannel {
     }
 
     pub async fn recv(&mut self) -> Result<UdpIncoming, NetError> {
-        self.rx
-            .recv()
-            .await
-            .ok_or_else(|| NetError::Closed("UDP 传输通道已关闭或超时".into()))
+        tokio::select! {
+            biased;
+            res = self.ctrl_rx.recv() => res
+                .map(|payload| UdpIncoming { payload, is_video: false })
+                .ok_or_else(udp_closed),
+            res = self.video_rx.recv() => res
+                .map(|payload| UdpIncoming { payload, is_video: true })
+                .ok_or_else(udp_closed),
+        }
     }
 
     pub fn stats(&self) -> UdpStatsSnapshot {
@@ -452,6 +537,35 @@ impl UdpChannel {
 
 impl Drop for UdpChannel {
     fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_replace(true);
+    }
+}
+
+fn udp_closed() -> NetError {
+    NetError::Closed("UDP 传输通道已关闭或超时".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lost_reliable_packet_closes_the_channel_for_reconnection() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut channel = UdpChannel::spawn(socket, UdpRoute::Direct(peer.local_addr().unwrap()), 1, false);
+        channel.sender.send_reliable(b"test message").await.unwrap();
+        {
+            let mut state = channel.sender.reliable_tx_state.lock().await;
+            assert_eq!(state.in_flight.len(), 1);
+            for entry in state.in_flight.values_mut() {
+                entry.first_sent = Instant::now() - RELIABLE_SEND_TIMEOUT;
+            }
+        }
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), channel.recv()).await,
+            Ok(Err(NetError::Closed(_)))
+        ));
+        assert!(matches!(channel.sender.send_reliable(b"next").await, Err(NetError::Closed(_))));
     }
 }

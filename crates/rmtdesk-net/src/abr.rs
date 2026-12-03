@@ -23,7 +23,7 @@ pub struct AbrController {
     fec_group_size: u8,
     bad_streak: u8,
     good_streak: u8,
-    last_adjust: Instant,
+    last_adjust: Option<Instant>,
 }
 
 impl AbrController {
@@ -38,7 +38,7 @@ impl AbrController {
             fec_group_size: 6,
             bad_streak: 0,
             good_streak: 0,
-            last_adjust: Instant::now() - Duration::from_secs(5),
+            last_adjust: None,
         }
     }
 
@@ -48,7 +48,7 @@ impl AbrController {
         self.current_bitrate = self.effective_tier.bitrate_bps();
         self.bad_streak = 0;
         self.good_streak = 0;
-        self.last_adjust = Instant::now();
+        self.last_adjust = Some(Instant::now());
         (self.effective_tier, self.current_bitrate)
     }
 
@@ -84,74 +84,88 @@ impl AbrController {
             6
         };
 
-        if self.last_adjust.elapsed() < Duration::from_millis(1200) {
-            return AbrAction::default();
-        }
-
         let max_br = self.effective_tier.bitrate_bps();
         let min_br = self.effective_tier.min_abr_bitrate_bps();
-        let high_loss = fb.loss_permille >= 20; // >= 2.0%
-        let severe_congestion = fb.loss_permille >= 35 || fb.rtt_ms >= 180;
+        let automatic = self.requested_preset == QualityPreset::Auto;
         let rtt_inflated =
             self.ema_rtt_ms > (self.baseline_rtt_ms * 1.8).max(self.baseline_rtt_ms + 35.0);
-        let crisp_link = fb.loss_permille == 0 && fb.rtt_ms <= 35 && fb.decode_ms <= 12.0;
+        let congested = fb.loss_permille >= 20 || rtt_inflated || fb.rtt_ms >= 180;
+        let active_video = fb.recv_fps >= self.effective_tier.max_fps() as f32 * 0.45;
+        let frame_budget_ms = 1000.0 / self.effective_tier.max_fps() as f32;
+        let slow_decode = automatic && active_video && fb.decode_ms > frame_budget_ms;
+        let crisp_link = !congested
+            && fb.loss_permille <= 2
+            && fb.rtt_ms <= 140
+            && active_video
+            && (0.0..=frame_budget_ms * 0.7).contains(&fb.decode_ms)
+            && fb.decode_ms > 0.0;
 
+        if congested || slow_decode {
+            self.bad_streak = self.bad_streak.saturating_add(1);
+        } else {
+            self.bad_streak = 0;
+        }
+        if crisp_link {
+            self.good_streak = self.good_streak.saturating_add(1);
+        } else {
+            self.good_streak = 0;
+        }
+
+        if self.last_adjust.is_some_and(|t| t.elapsed() < Duration::from_millis(1200)) {
+            return AbrAction::default();
+        }
         let mut action = AbrAction::default();
 
-        if high_loss || rtt_inflated || severe_congestion {
-            self.good_streak = 0;
-            self.bad_streak = self.bad_streak.saturating_add(1);
-
-            if self.requested_preset == QualityPreset::Auto && self.bad_streak >= 2 {
+        if congested || slow_decode {
+            let factor = if fb.loss_permille >= 60 { 0.65 } else { 0.78 };
+            let backed_off = (self.current_bitrate as f64 * factor) as u32;
+            if automatic && self.bad_streak >= 2 {
                 if let Some(lower) = step_down_tier(self.effective_tier) {
                     self.effective_tier = lower;
-                    self.current_bitrate = lower.bitrate_bps();
+                    self.current_bitrate =
+                        backed_off.clamp(lower.min_abr_bitrate_bps(), lower.bitrate_bps());
                     self.bad_streak = 0;
-                    self.last_adjust = Instant::now();
+                    self.last_adjust = Some(Instant::now());
                     action.new_tier = Some(lower);
                     action.new_bitrate = Some(self.current_bitrate);
                     return action;
                 }
             }
 
-            let factor = if fb.loss_permille >= 60 { 0.65 } else { 0.78 };
-            let next = ((self.current_bitrate as f64 * factor) as u32).max(min_br);
+            let next = backed_off.max(min_br);
             if next != self.current_bitrate {
                 self.current_bitrate = next;
-                self.last_adjust = Instant::now();
+                self.last_adjust = Some(Instant::now());
                 action.new_bitrate = Some(next);
             }
         } else if crisp_link {
-            self.bad_streak = 0;
-            self.good_streak = self.good_streak.saturating_add(1);
-
             if self.current_bitrate < max_br {
                 let bumped = ((self.current_bitrate as f64 * 1.15) as u32)
                     .max(self.current_bitrate + 400_000)
                     .min(max_br);
                 if bumped != self.current_bitrate {
                     self.current_bitrate = bumped;
-                    self.last_adjust = Instant::now();
+                    self.last_adjust = Some(Instant::now());
                     action.new_bitrate = Some(bumped);
                 }
-            } else if self.requested_preset == QualityPreset::Auto && self.good_streak >= 3 {
+            } else if automatic && self.good_streak >= 6 {
                 if let Some(higher) = step_up_tier(self.effective_tier) {
                     self.effective_tier = higher;
-                    self.current_bitrate = (higher.bitrate_bps() * 3) / 4;
+                    self.current_bitrate = (self.current_bitrate * 6 / 5)
+                        .clamp(higher.min_abr_bitrate_bps(), higher.bitrate_bps());
                     self.good_streak = 0;
-                    self.last_adjust = Instant::now();
+                    self.last_adjust = Some(Instant::now());
                     action.new_tier = Some(higher);
                     action.new_bitrate = Some(self.current_bitrate);
                 }
             }
-        } else if fb.loss_permille <= 5 && self.current_bitrate < max_br {
-            self.bad_streak = 0;
+        } else if active_video && fb.loss_permille <= 5 && self.current_bitrate < max_br {
             let bumped = ((self.current_bitrate as f64 * 1.10) as u32)
                 .max(self.current_bitrate + 300_000)
                 .min(max_br);
             if bumped != self.current_bitrate {
                 self.current_bitrate = bumped;
-                self.last_adjust = Instant::now();
+                self.last_adjust = Some(Instant::now());
                 action.new_bitrate = Some(bumped);
             }
         }
@@ -200,7 +214,7 @@ mod tests {
     fn auto_quality_steps_down_and_up_by_network_signal() {
         let mut abr = AbrController::new(QualityPreset::Auto);
         // Simulate two sustained high-loss windows -> steps down Balanced -> Fast (720p30)
-        abr.last_adjust = Instant::now() - Duration::from_secs(5);
+        abr.last_adjust = None;
         let a1 = abr.on_feedback(NetworkFeedback {
             rtt_ms: 210,
             loss_permille: 45,
@@ -208,7 +222,7 @@ mod tests {
             decode_ms: 6.0,
         });
         assert!(a1.new_tier.is_none());
-        abr.last_adjust = Instant::now() - Duration::from_secs(5);
+        abr.last_adjust = None;
         let a2 = abr.on_feedback(NetworkFeedback {
             rtt_ms: 220,
             loss_permille: 50,
@@ -217,18 +231,56 @@ mod tests {
         });
         assert_eq!(a2.new_tier, Some(QualityPreset::Fast));
 
-        // Simulate 3 crisp LAN windows -> steps back up Fast -> Balanced (1080p60)
-        for step in 0..3 {
-            abr.last_adjust = Instant::now() - Duration::from_secs(5);
+        // Recovery requires sustained clean, active video, even on a stable off-site link.
+        for step in 0..6 {
+            abr.last_adjust = None;
             let act = abr.on_feedback(NetworkFeedback {
-                rtt_ms: 8,
+                rtt_ms: 70,
                 loss_permille: 0,
                 recv_fps: 60.0,
                 decode_ms: 3.5,
             });
-            if step == 2 {
+            if step == 5 {
                 assert_eq!(act.new_tier, Some(QualityPreset::Balanced));
+                assert_eq!(act.new_bitrate, Some(3_000_000));
+            } else {
+                assert!(act.new_tier.is_none());
             }
         }
+    }
+
+    #[test]
+    fn auto_quality_does_not_raise_bitrate_on_a_lossy_downgrade() {
+        let mut abr = AbrController::new(QualityPreset::Auto);
+        abr.current_bitrate = QualityPreset::Balanced.min_abr_bitrate_bps();
+        let lossy = NetworkFeedback {
+            rtt_ms: 85,
+            loss_permille: 65,
+            recv_fps: 30.0,
+            decode_ms: 5.0,
+        };
+        assert!(abr.on_feedback(lossy).new_tier.is_none());
+        let action = abr.on_feedback(lossy);
+        assert_eq!(action.new_tier, Some(QualityPreset::Fast));
+        assert!(action.new_bitrate.unwrap() < QualityPreset::Balanced.min_abr_bitrate_bps());
+    }
+
+    #[test]
+    fn idle_feedback_interrupts_a_promotion_streak() {
+        let mut abr = AbrController::new(QualityPreset::Auto);
+        let mut feedback = NetworkFeedback {
+            rtt_ms: 18,
+            loss_permille: 0,
+            recv_fps: 55.0,
+            decode_ms: 4.0,
+        };
+        for _ in 0..5 {
+            assert!(abr.on_feedback(feedback).new_tier.is_none());
+        }
+        feedback.recv_fps = 0.0;
+        assert!(abr.on_feedback(feedback).new_tier.is_none());
+        feedback.recv_fps = 55.0;
+        assert!(abr.on_feedback(feedback).new_tier.is_none());
+        assert_eq!(abr.good_streak, 1);
     }
 }

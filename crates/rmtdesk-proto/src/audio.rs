@@ -115,7 +115,8 @@ pub fn encode_stereo_adpcm(interleaved_pcm: &[i16]) -> Vec<u8> {
 
 /// Decodes a self-contained stereo IMA-ADPCM packet back to interleaved PCM16.
 pub fn decode_stereo_adpcm(packet: &[u8]) -> Vec<i16> {
-    if packet.len() < 8 {
+    const MAX_ADPCM_PACKET_BYTES: usize = 8 + 48_000;
+    if packet.len() < 8 || packet.len() > MAX_ADPCM_PACKET_BYTES {
         return Vec::new();
     }
     let l_pred = i16::from_le_bytes([packet[0], packet[1]]);
@@ -133,7 +134,10 @@ pub fn decode_stereo_adpcm(packet: &[u8]) -> Vec<i16> {
     };
 
     let tail = &packet[8..];
-    let mut out = Vec::with_capacity((tail.len() + 1) * 2);
+    let Some(cap) = tail.len().checked_add(1).and_then(|n| n.checked_mul(2)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(cap);
     out.push(l_pred);
     out.push(r_pred);
 

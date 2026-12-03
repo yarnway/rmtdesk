@@ -67,6 +67,7 @@ fn main() {
             for fw in [
                 "AppKit",
                 "Carbon",
+                "CFNetwork",
                 "CoreFoundation",
                 "CoreGraphics",
                 "CoreMedia",

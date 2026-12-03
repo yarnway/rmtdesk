@@ -22,7 +22,7 @@ impl AudioCapturer {
 
     /// Reads up to `max_frames` stereo frames into `out_pcm` (length >= max_frames * 2).
     pub fn read_frames(&mut self, out_pcm: &mut [i16]) -> Result<usize, FfiError> {
-        let max_frames = (out_pcm.len() / AUDIO_CHANNELS) as u32;
+        let max_frames = u32::try_from(out_pcm.len() / AUDIO_CHANNELS).unwrap_or(u32::MAX);
         if max_frames == 0 {
             return Err(FfiError::InvalidArg);
         }
@@ -57,7 +57,7 @@ impl AudioPlayer {
     }
 
     pub fn write_frames(&mut self, pcm: &[i16], volume: f32) -> Result<(), FfiError> {
-        let frames = (pcm.len() / AUDIO_CHANNELS) as u32;
+        let frames = u32::try_from(pcm.len() / AUDIO_CHANNELS).map_err(|_| FfiError::InvalidArg)?;
         if frames == 0 {
             return Ok(());
         }

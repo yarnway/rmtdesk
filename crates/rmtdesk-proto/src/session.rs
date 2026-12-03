@@ -341,8 +341,8 @@ mod tests {
     fn session_cipher_encrypt_decrypt_and_replay() {
         let v = EphemeralKeyPair::generate();
         let h = EphemeralKeyPair::generate();
-        let s1 = v.diffie_hellman(&h.public);
-        let s2 = h.diffie_hellman(&v.public);
+        let s1 = v.diffie_hellman(&h.public).unwrap();
+        let s2 = h.diffie_hellman(&v.public).unwrap();
         assert_eq!(s1, s2);
 
         let mut viewer_cipher = SessionCipher::derive(&s1, &v.nonce, &h.nonce, false);
@@ -430,5 +430,46 @@ mod tests {
         assert_eq!(map_cross_os_vk(0x5B, OsKind::MacOS, OsKind::Windows, true), 0xA2);
         assert_eq!(map_cross_os_vk(0xA2, OsKind::Windows, OsKind::MacOS, true), 0x5B);
         assert_eq!(map_cross_os_vk(0x5B, OsKind::Windows, OsKind::Windows, true), 0x5B);
+    }
+
+    #[test]
+    fn reconnect_token_enforces_disable_policy_and_token_scoping() {
+        use crate::invite::ReconnectGrant;
+        let mut mgr = InviteManager::new();
+        let tok1 = mgr.issue_reconnect_token(ReconnectGrant {
+            allow_control: true,
+            allow_audio: true,
+            monitor_index: 0,
+        });
+        assert!(mgr.verify_reconnect_token(&tok1).is_some());
+
+        // Scoped clear with a wrong token must NOT clear tok1
+        let wrong_tok = [0xAAu8; 32];
+        mgr.clear_reconnect_token_if(&wrong_tok);
+        assert!(mgr.verify_reconnect_token(&tok1).is_some());
+
+        // Scoped clear with tok1 clears it
+        mgr.clear_reconnect_token_if(&tok1);
+        assert!(mgr.verify_reconnect_token(&tok1).is_none());
+
+        // Disabling remote assist revokes active reconnect token
+        let tok2 = mgr.issue_reconnect_token(ReconnectGrant {
+            allow_control: false,
+            allow_audio: false,
+            monitor_index: 0,
+        });
+        mgr.set_allow_remote_assist(false);
+        assert!(mgr.verify_reconnect_token(&tok2).is_none());
+        mgr.set_allow_remote_assist(true);
+        assert!(mgr.verify_reconnect_token(&tok2).is_none());
+
+        // Switching to ManualConfirmOnly revokes active reconnect token
+        let tok3 = mgr.issue_reconnect_token(ReconnectGrant {
+            allow_control: true,
+            allow_audio: false,
+            monitor_index: 0,
+        });
+        mgr.set_auth_policy(ConnectAuthMode::ManualConfirmOnly, CodeVerificationKind::Both);
+        assert!(mgr.verify_reconnect_token(&tok3).is_none());
     }
 }

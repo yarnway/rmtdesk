@@ -48,6 +48,14 @@ impl DesktopCapturer {
     }
 
     pub fn capture_frame(&mut self, timeout_ms: u32) -> Result<CapturedFrame<'_>, FfiError> {
+        self.capture_frame_with_refresh(timeout_ms, false)
+    }
+
+    pub fn capture_frame_with_refresh(
+        &mut self,
+        timeout_ms: u32,
+        refresh_if_idle: bool,
+    ) -> Result<CapturedFrame<'_>, FfiError> {
         let mut ptr_bgra: *mut u8 = ptr::null_mut();
         let mut width = 0u32;
         let mut height = 0u32;
@@ -56,6 +64,7 @@ impl DesktopCapturer {
             sys::rmtdesk_capture_frame(
                 self.raw,
                 timeout_ms,
+                i32::from(refresh_if_idle),
                 &mut ptr_bgra,
                 &mut width,
                 &mut height,
@@ -63,8 +72,16 @@ impl DesktopCapturer {
             )
         };
         FfiError::from_code(rc)?;
-        let len = (stride as usize).saturating_mul(height as usize);
-        let bgra = unsafe { std::slice::from_raw_parts(ptr_bgra, len) };
+        let len = (stride as usize)
+            .checked_mul(height as usize)
+            .ok_or(FfiError::Platform(-5))?;
+        let bgra = if len == 0 {
+            &[]
+        } else if ptr_bgra.is_null() {
+            return Err(FfiError::Platform(-5));
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr_bgra, len) }
+        };
         Ok(CapturedFrame {
             bgra,
             width,

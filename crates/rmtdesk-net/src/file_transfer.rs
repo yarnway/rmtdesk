@@ -2,12 +2,15 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
 pub const FILE_CHUNK_SIZE: usize = 48 * 1024; // 48 KiB per chunk (friendly to interactive video latency)
 pub const MAX_TRANSFER_FILE_SIZE: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB safety limit
+const MAX_ACTIVE_TRANSFERS: usize = 8;
+const STALE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferStatus {
@@ -35,7 +38,36 @@ pub fn default_receive_dir() -> PathBuf {
     std::env::temp_dir().join("RMTDesk-Files")
 }
 
-/// Sanitizes remote file name to prevent any path traversal attacks.
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Sanitizes remote file name to prevent any path traversal or Windows device-name attacks.
 pub fn sanitize_file_name(raw: &str) -> String {
     let base = Path::new(raw)
         .file_name()
@@ -43,16 +75,39 @@ pub fn sanitize_file_name(raw: &str) -> String {
         .unwrap_or("received_file.bin");
     let cleaned: String = base
         .chars()
+        .filter(|c| !c.is_control())
         .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             other => other,
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
+    let mut trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.').to_string();
+    if trimmed.is_empty() {
+        return "received_file.bin".to_string();
+    }
+    if trimmed.chars().count() > 180 {
+        let p = Path::new(&trimmed);
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+        let ext_part = if !ext.is_empty() && ext.chars().count() <= 16 {
+            format!(".{ext}")
+        } else {
+            String::new()
+        };
+        let max_stem = 180usize.saturating_sub(ext_part.chars().count());
+        let stem: String = trimmed.chars().take(max_stem).collect();
+        trimmed = format!("{}{}", stem.trim_end_matches(|c: char| c.is_whitespace() || c == '.'), ext_part);
+    }
+    let stem = Path::new(&trimmed)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if is_windows_reserved_stem(stem) {
+        trimmed = format!("_{trimmed}");
+    }
     if trimmed.is_empty() {
         "received_file.bin".to_string()
     } else {
-        trimmed.to_string()
+        trimmed
     }
 }
 
@@ -71,6 +126,26 @@ pub fn compute_file_sha256(path: &Path) -> std::io::Result<(u64, [u8; 32])> {
     }
     let digest: [u8; 32] = hasher.finalize().into();
     Ok((total, digest))
+}
+
+pub(crate) async fn prepare_file_sha256(path: &Path) -> std::io::Result<(u64, [u8; 32])> {
+    use tokio::io::AsyncReadExt;
+
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 128 * 1024];
+    let mut total = 0u64;
+    loop {
+        let count = file.read(&mut buffer).await?;
+        if count == 0 {
+            return Ok((total, hasher.finalize().into()));
+        }
+        total += count as u64;
+        if total > MAX_TRANSFER_FILE_SIZE {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        hasher.update(&buffer[..count]);
+    }
 }
 
 fn unique_dest_path(dir: &Path, safe_name: &str) -> PathBuf {
@@ -133,8 +208,13 @@ impl IncomingTransferManager {
         if total_size > MAX_TRANSFER_FILE_SIZE {
             return Err("文件超过单文件 2 GiB 传输上限".into());
         }
+        self.active
+            .retain(|_, f| f.started_at.elapsed() < STALE_TRANSFER_TIMEOUT);
         if self.active.contains_key(&transfer_id) {
             return Err("传输已存在".into());
+        }
+        if self.active.len() >= MAX_ACTIVE_TRANSFERS {
+            return Err("同时接收的文件数量已达上限".into());
         }
         fs::create_dir_all(&receive_dir).map_err(|e| format!("无法访问接收目录: {e}"))?;
         let safe_name = sanitize_file_name(raw_name);
@@ -186,6 +266,7 @@ impl IncomingTransferManager {
             .map_err(|e| format!("写入文件失败: {e}"))?;
         entry.hasher.update(data);
         entry.received += data.len() as u64;
+        entry.started_at = Instant::now();
 
         let received = entry.received;
         if received >= entry.total_size {
@@ -193,7 +274,7 @@ impl IncomingTransferManager {
             done.writer
                 .flush()
                 .map_err(|e| format!("刷新文件缓冲失败: {e}"))?;
-            let file = done
+            let mut file = done
                 .writer
                 .into_inner()
                 .map_err(|e| format!("完成文件写入失败: {e}"))?;
@@ -202,17 +283,39 @@ impl IncomingTransferManager {
                 .map_err(|e| format!("保存文件失败: {e}"))?;
             let actual: [u8; 32] = done.hasher.finalize().into();
             if actual == done.expected_sha256 {
-                let final_path = unique_dest_path(&done.receive_dir, &done.file_name);
-                if let Err(e) = file.persist_noclobber(&final_path) {
+                let mut saved_final: Option<PathBuf> = None;
+                for _attempt in 0..64 {
+                    let candidate = unique_dest_path(&done.receive_dir, &done.file_name);
+                    match file.persist_noclobber(&candidate) {
+                        Ok(_) => {
+                            saved_final = Some(candidate);
+                            break;
+                        }
+                        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            file = err.file;
+                        }
+                        Err(err) => {
+                            return Ok(ChunkApplyOutcome {
+                                received_bytes: received,
+                                completion: Some(TransferCompletion {
+                                    ok: false,
+                                    saved_path: String::new(),
+                                    message: format!("保存接收文件失败: {err}"),
+                                }),
+                            });
+                        }
+                    }
+                }
+                let Some(final_path) = saved_final else {
                     return Ok(ChunkApplyOutcome {
                         received_bytes: received,
                         completion: Some(TransferCompletion {
                             ok: false,
                             saved_path: String::new(),
-                            message: format!("保存接收文件失败: {e}"),
+                            message: "保存接收文件失败: 目标文件名冲突".into(),
                         }),
                     });
-                }
+                };
                 let saved = final_path.to_string_lossy().into_owned();
                 let secs = done.started_at.elapsed().as_secs_f64().max(0.001);
                 let mbps = (done.total_size as f64 / (1024.0 * 1024.0)) / secs;
@@ -250,6 +353,60 @@ impl IncomingTransferManager {
     }
 }
 
+/// Async-friendly wrapper that offloads blocking file creation, fsync, and atomic rename to Tokio's blocking pool.
+#[derive(Clone, Default)]
+pub struct AsyncIncomingTransfers {
+    inner: Arc<Mutex<IncomingTransferManager>>,
+}
+
+impl AsyncIncomingTransfers {
+    pub async fn on_offer(
+        &self,
+        receive_dir: PathBuf,
+        transfer_id: u64,
+        raw_name: String,
+        total_size: u64,
+        sha256: [u8; 32],
+    ) -> Result<(), String> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let mut mgr = inner
+                .lock()
+                .map_err(|_| "文件接收管理器不可用".to_string())?;
+            mgr.on_offer(receive_dir, transfer_id, &raw_name, total_size, sha256)
+        })
+        .await
+        .map_err(|e| format!("文件接收任务失败: {e}"))?
+    }
+
+    pub async fn on_chunk(
+        &self,
+        transfer_id: u64,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<ChunkApplyOutcome, String> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let mut mgr = inner
+                .lock()
+                .map_err(|_| "文件接收管理器不可用".to_string())?;
+            mgr.on_chunk(transfer_id, offset, &data)
+        })
+        .await
+        .map_err(|e| format!("文件写入任务失败: {e}"))?
+    }
+
+    pub async fn on_cancel(&self, transfer_id: u64) {
+        let inner = Arc::clone(&self.inner);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut mgr) = inner.lock() {
+                mgr.on_cancel(transfer_id);
+            }
+        })
+        .await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +421,8 @@ mod tests {
             sanitize_file_name(r"C:\evil\..\report:2026?.pdf"),
             "report_2026_.pdf"
         );
+        assert_eq!(sanitize_file_name("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_file_name("a ."), "a");
     }
 
     #[test]
