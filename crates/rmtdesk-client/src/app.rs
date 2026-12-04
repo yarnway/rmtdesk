@@ -22,7 +22,7 @@ use rmtdesk_net::file_transfer::{default_receive_dir, FileTransferProgress};
 use rmtdesk_net::session_mgr::{
     run_host_session, start_viewer_session_with_audio, AudioSource, CaptureSource,
     HostConsentDecision, HostConsentRequest, HostControlCmd, HostEvent, HostSessionConfig,
-    HostSessionStats, ViewerAudioOptions, ViewerCmd, ViewerConnectStage, ViewerHandle, ViewerPhase,
+    HostSessionStats, ViewerAudioOptions, ViewerConnectStage, ViewerHandle, ViewerPhase,
     ViewerStats,
 };
 use rmtdesk_net::signaling_client::{IncomingPairInfo, SignalingClient, SignalingStatus};
@@ -55,7 +55,9 @@ mod session_ui;
 mod settings;
 mod viewer;
 
-use self::backend::{spawn_embedded_server, spawn_host_background_dispatcher, HostDispatcherDeps};
+use self::backend::{
+    spawn_embedded_server, spawn_host_background_dispatcher, HostDispatcher, HostDispatcherDeps,
+};
 use self::format::{
     clamp_chars, format_monitor_long_label, format_monitor_short_label, group_temp_code,
     non_empty_opt, set_tray_language, truncate_str,
@@ -127,7 +129,7 @@ pub struct RmtDeskApp {
     host_prefs: Arc<StdMutex<HostRuntimePrefs>>,
     file_receive_dir_tx: watch::Sender<PathBuf>,
     file_permission_tx: watch::Sender<bool>,
-    host_dispatch_task: Option<tokio::task::JoinHandle<()>>,
+    host_dispatch_task: Option<HostDispatcher>,
     pending_consent: Option<PendingConsentUi>,
     active_host_stats: Option<HostSessionStats>,
 
@@ -394,7 +396,7 @@ impl RmtDeskApp {
             task.abort();
         }
         if let Some(v) = self.viewer.take() {
-            let _ = v.cmd_tx.try_send(ViewerCmd::Disconnect);
+            v.disconnect();
         }
         self.viewer_active_flag.store(false, Ordering::SeqCst);
         self.viewer_phase = None;
@@ -500,13 +502,11 @@ impl RmtDeskApp {
             task.abort();
         }
         if let Some(v) = self.viewer.take() {
-            let _ = v.cmd_tx.try_send(ViewerCmd::Disconnect);
+            v.disconnect();
         }
         self.viewer_active_flag.store(false, Ordering::SeqCst);
         self.stop_host_now(text!(Language::Chinese, AppExited));
-        if let Some(task) = self.host_dispatch_task.take() {
-            task.abort();
-        }
+        drop(self.host_dispatch_task.take());
         self.signaling.shutdown();
         if let Some(task) = self.embedded_server_task.take() {
             task.abort();
@@ -525,9 +525,7 @@ impl RmtDeskApp {
 
     pub(super) fn reconnect_signaling(&mut self, ctx: &egui::Context) {
         let _rt_guard = self.rt.enter();
-        if let Some(task) = self.host_dispatch_task.take() {
-            task.abort();
-        }
+        drop(self.host_dispatch_task.take());
         self.signaling.shutdown();
         let token = non_empty_opt(&self.config.server_token);
         let (sig, pair_rx_async) = SignalingClient::connect_with_identity(

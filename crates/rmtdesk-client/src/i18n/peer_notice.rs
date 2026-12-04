@@ -131,6 +131,7 @@ fn exact_notice(message: &str) -> Option<&'static str> {
         "被控方已结束共享" => "The remote device stopped sharing",
         "无法读取本地文件" => "Could not read the local file",
         "连接中断，文件未传完" => "Connection interrupted before the file finished sending",
+        "等待远端保存确认超时" => "The remote device did not confirm that the file was saved",
         "H.264 解码线程已结束" => "The H.264 decoder stopped",
         "信令服务未运行" => "The connection server is offline",
         "信令连接中断" => "Connection to the server was lost",

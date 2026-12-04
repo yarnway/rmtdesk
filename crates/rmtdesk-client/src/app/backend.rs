@@ -13,13 +13,27 @@ pub(super) struct HostDispatcherDeps {
     pub(super) ui_events: std::sync::mpsc::Sender<HostEvent>,
 }
 
+pub(super) struct HostDispatcher {
+    task: tokio::task::JoinHandle<()>,
+    accepting: Arc<AtomicBool>,
+}
+
+impl Drop for HostDispatcher {
+    fn drop(&mut self) {
+        self.accepting.store(false, Ordering::SeqCst);
+        self.task.abort();
+    }
+}
+
 pub(super) fn spawn_host_background_dispatcher(
     rt: &TokioHandle,
     mut pair_rx_async: mpsc::Receiver<IncomingPairInfo>,
     deps: HostDispatcherDeps,
-) -> tokio::task::JoinHandle<()> {
+) -> HostDispatcher {
     let rt_inner = rt.clone();
-    rt.spawn(async move {
+    let accepting = Arc::new(AtomicBool::new(true));
+    let active = Arc::clone(&accepting);
+    let task = rt.spawn(async move {
         while let Some(pair) = pair_rx_async.recv().await {
             let (ev_tx, mut ev_rx) = mpsc::channel::<HostEvent>(64);
             let (ctrl_tx, ctrl_rx) = mpsc::channel::<HostControlCmd>(32);
@@ -27,6 +41,9 @@ pub(super) fn spawn_host_background_dispatcher(
                 let Ok(mut slot) = deps.host_ctrl_slot.lock() else {
                     continue;
                 };
+                if !active.load(Ordering::SeqCst) {
+                    break;
+                }
                 if slot.is_some() || deps.viewer_active_flag.load(Ordering::SeqCst) {
                     continue;
                 }
@@ -92,7 +109,8 @@ pub(super) fn spawn_host_background_dispatcher(
                 ctx.request_repaint();
             });
         }
-    })
+    });
+    HostDispatcher { task, accepting }
 }
 
 pub(super) fn spawn_embedded_server(

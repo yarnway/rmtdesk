@@ -87,27 +87,33 @@ pub fn sanitize_file_name(raw: &str) -> String {
     if trimmed.is_empty() {
         return "received_file.bin".to_string();
     }
-    if trimmed.chars().count() > 180 {
+    // Leave room for the collision suffix on filesystems with a byte limit per name.
+    const MAX_NAME_BYTES: usize = 180;
+    if trimmed.len() > MAX_NAME_BYTES {
         let p = Path::new(&trimmed);
         let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-        let ext_part = if !ext.is_empty() && ext.chars().count() <= 16 {
+        let ext_part = if !ext.is_empty() && ext.len() <= 16 {
             format!(".{ext}")
         } else {
             String::new()
         };
-        let max_stem = 180usize.saturating_sub(ext_part.chars().count());
-        let stem: String = trimmed.chars().take(max_stem).collect();
+        let mut stem_end = MAX_NAME_BYTES - ext_part.len();
+        while !trimmed.is_char_boundary(stem_end) {
+            stem_end -= 1;
+        }
+        let stem = &trimmed[..stem_end];
         trimmed = format!(
             "{}{}",
             stem.trim_end_matches(|c: char| c.is_whitespace() || c == '.'),
             ext_part
         );
     }
-    let stem = Path::new(&trimmed)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    if is_windows_reserved_stem(stem) {
+    let first_component = trimmed
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
+    if is_windows_reserved_stem(first_component) {
         trimmed = format!("_{trimmed}");
     }
     if trimmed.is_empty() {
@@ -438,7 +444,15 @@ mod tests {
             "report_2026_.pdf"
         );
         assert_eq!(sanitize_file_name("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_file_name("con .archive.txt"), "_con .archive.txt");
         assert_eq!(sanitize_file_name("a ."), "a");
+    }
+
+    #[test]
+    fn long_unicode_names_fit_a_filesystem_component_and_preserve_extension() {
+        let name = sanitize_file_name(&format!("{}.pdf", "档".repeat(100)));
+        assert!(name.len() <= 180);
+        assert!(name.ends_with(".pdf"));
     }
 
     #[test]

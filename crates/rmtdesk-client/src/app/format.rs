@@ -30,7 +30,7 @@ pub(super) fn format_monitor_long_label(
     if idx == ALL_MONITORS_INDEX {
         return text!(language, AllDisplaysWide).to_string();
     }
-    if let Some(m) = monitors.get(idx as usize) {
+    if let Some(m) = monitors.iter().find(|monitor| monitor.index == idx) {
         let name = truncate_str(&m.name, 16);
         text!(
             language,
@@ -98,5 +98,20 @@ mod tests {
         assert_eq!(s, "你好世界");
         clamp_chars(&mut s, 10);
         assert_eq!(s, "你好世界");
+    }
+
+    #[test]
+    fn monitor_label_keeps_native_display_index_after_permission_filtering() {
+        let monitors = vec![MonitorInfo {
+            index: 1,
+            name: "External display".into(),
+            left: 1920,
+            top: 0,
+            width: 1280,
+            height: 720,
+            is_primary: false,
+        }];
+        let label = format_monitor_long_label(Language::English, 1, &monitors);
+        assert!(label.contains("Display 2") && label.contains("1280×720"));
     }
 }

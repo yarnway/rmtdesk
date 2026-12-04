@@ -22,7 +22,8 @@ use super::display::enumerate_source_monitors;
 use super::host::HostEvent;
 use super::local_video_quality;
 use super::viewer::{
-    cancellable, AttemptOutcome, ViewerAttemptParams, ViewerCmd, ViewerConnectStage, ViewerPhase,
+    cancellable, notify_peer_disconnected, AttemptOutcome, ViewerAttemptParams, ViewerCmd,
+    ViewerCommands, ViewerConnectStage, ViewerPhase,
 };
 
 pub(super) struct HostAuthSuccess {
@@ -230,7 +231,7 @@ pub(super) async fn viewer_handshake_and_auth(
     target_id: DeviceId,
     params: &mut ViewerAttemptParams,
     phase_tx: &tokio::sync::watch::Sender<ViewerPhase>,
-    cmd_rx: &mut mpsc::Receiver<ViewerCmd>,
+    cmd_rx: &mut ViewerCommands,
 ) -> Result<ViewerSessionStart, AttemptOutcome> {
     let reconnect_token_in = params.reconnect_token_in;
     let mut quality = params.quality;
@@ -345,20 +346,22 @@ pub(super) async fn viewer_handshake_and_auth(
 
     // 1. E2E Handshake
     let viewer_eph = EphemeralKeyPair::generate();
-    if let Err(e) = raw_link
-        .send_handshake(&HandshakeMsg::ClientHello {
-            target_device_id: target_id,
-            viewer_ephemeral_pk: viewer_eph.public,
-            viewer_nonce: viewer_eph.nonce,
-        })
-        .await
-    {
-        return Err(drop_or_fatal(
-            reconnect_token_in,
-            e.to_string(),
-            quality,
-            host_name,
-        ));
+    let hello = HandshakeMsg::ClientHello {
+        target_device_id: target_id,
+        viewer_ephemeral_pk: viewer_eph.public,
+        viewer_nonce: viewer_eph.nonce,
+    };
+    match cancellable(raw_link.send_handshake(&hello), cmd_rx).await {
+        Some(Ok(())) => {}
+        Some(Err(e)) => {
+            return Err(drop_or_fatal(
+                reconnect_token_in,
+                e.to_string(),
+                quality,
+                host_name,
+            ))
+        }
+        None => return Err(AttemptOutcome::UserOrPeerEnded("已取消连接".into())),
     }
 
     let server_hello = match cancellable(raw_link.recv_handshake(), cmd_rx).await {
@@ -422,7 +425,7 @@ pub(super) async fn viewer_handshake_and_auth(
         viewer_os: OsKind::current(),
         reconnect_token: reconnect_token_in,
     };
-    let sent = sender.send_control(&auth).await;
+    let sent = cancellable(sender.send_control(&auth), cmd_rx).await;
     if let SessionMsg::AuthSubmit {
         code,
         reconnect_token,
@@ -432,13 +435,20 @@ pub(super) async fn viewer_handshake_and_auth(
         code.zeroize();
         reconnect_token.zeroize();
     }
-    if let Err(e) = sent {
-        return Err(drop_or_fatal(
-            reconnect_token_in,
-            e.to_string(),
-            quality,
-            host_name,
-        ));
+    match sent {
+        Some(Ok(())) => {}
+        Some(Err(e)) => {
+            return Err(drop_or_fatal(
+                reconnect_token_in,
+                e.to_string(),
+                quality,
+                host_name,
+            ))
+        }
+        None => {
+            notify_peer_disconnected(&sender, "控制端已取消连接").await;
+            return Err(AttemptOutcome::UserOrPeerEnded("已取消连接".into()));
+        }
     }
 
     // Extend the deadline only after a successful verification reaches the approval phase.
@@ -449,7 +459,7 @@ pub(super) async fn viewer_handshake_and_auth(
         let msg = tokio::select! {
             cmd = cmd_rx.recv() => {
                 if matches!(cmd, Some(ViewerCmd::Disconnect) | None) {
-                    let _ = sender.send_control(&SessionMsg::Bye { reason: "控制端已取消连接".into() }).await;
+                    notify_peer_disconnected(&sender, "控制端已取消连接").await;
                     return Err(AttemptOutcome::UserOrPeerEnded("已取消连接".into()));
                 }
                 continue;

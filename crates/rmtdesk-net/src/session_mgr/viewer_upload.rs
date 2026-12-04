@@ -26,6 +26,7 @@ pub(super) struct ActiveUpload {
     pub started_at: Instant,
     pub accept_tx: Option<oneshot::Sender<Result<(), String>>>,
     pub ack_tx: watch::Sender<u64>,
+    completion_tx: oneshot::Sender<()>,
     pub task: tokio::task::JoinHandle<()>,
 }
 
@@ -99,21 +100,24 @@ impl UploadCoordinator {
     ) {
         if let Some(ref mut up) = self.active {
             if up.transfer_id == transfer_id
-                && (up.acked_bytes..=up.total_size).contains(&received_bytes)
+                && received_bytes > up.acked_bytes
+                && received_bytes <= up.total_size
             {
                 up.acked_bytes = received_bytes;
                 let _ = up.ack_tx.send(received_bytes);
                 let secs = up.started_at.elapsed().as_secs_f32().max(0.05);
                 let speed_mbps = (received_bytes as f32 / (1024.0 * 1024.0)) / secs;
-                let _ = transfer_tx.send(Some(FileTransferProgress {
-                    transfer_id,
-                    file_name: up.file_name.clone(),
-                    is_upload: true,
-                    transferred_bytes: received_bytes,
-                    total_bytes: up.total_size,
-                    speed_mbps,
-                    status: TransferStatus::Transferring,
-                }));
+                transfer_tx.send_if_modified(|current| {
+                    let Some(progress) = current.as_mut().filter(|progress| {
+                        progress.transfer_id == transfer_id
+                            && matches!(progress.status, TransferStatus::Transferring)
+                    }) else {
+                        return false;
+                    };
+                    progress.transferred_bytes = received_bytes;
+                    progress.speed_mbps = speed_mbps;
+                    true
+                });
             }
         }
     }
@@ -127,7 +131,9 @@ impl UploadCoordinator {
         transfer_tx: &watch::Sender<Option<FileTransferProgress>>,
     ) {
         if let Some(up) = self.active.take_if(|u| u.transfer_id == transfer_id) {
-            if !ok {
+            if ok {
+                let _ = up.completion_tx.send(());
+            } else {
                 up.task.abort();
             }
             let secs = up.started_at.elapsed().as_secs_f32().max(0.05);
@@ -186,6 +192,23 @@ fn finish_interrupted(
             false
         }
     });
+}
+
+async fn await_save_confirmation(
+    completion: oneshot::Receiver<()>,
+    deadline: Duration,
+    transfer_tx: &watch::Sender<Option<FileTransferProgress>>,
+    transfer_id: u64,
+) -> bool {
+    if tokio::time::timeout(deadline, completion).await.is_ok() {
+        return false;
+    }
+    finish_interrupted(
+        transfer_tx,
+        transfer_id,
+        TransferStatus::Failed("等待远端保存确认超时".into()),
+    );
+    true
 }
 
 fn emit_failed(
@@ -264,6 +287,7 @@ async fn start_file_upload_offer(
 
     let (accept_tx, accept_rx) = oneshot::channel::<Result<(), String>>();
     let (ack_tx, mut ack_rx) = watch::channel::<u64>(0);
+    let (completion_tx, completion_rx) = oneshot::channel();
 
     let sender_c = sender.clone();
     let tx_prog = transfer_tx.clone();
@@ -320,10 +344,10 @@ async fn start_file_upload_offer(
                 .is_err()
             {
                 emit_failed(&tx_prog, transfer_id, fname_c, 0, 0, "发送文件失败");
+                return;
             }
-            return;
         }
-        let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+        let mut buf = vec![0u8; FILE_CHUNK_SIZE.min(total_size as usize)];
         let mut offset = 0u64;
         let max_in_flight = (FILE_CHUNK_SIZE * 4) as u64;
 
@@ -405,6 +429,19 @@ async fn start_file_upload_offer(
             offset += n as u64;
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+
+        if await_save_confirmation(
+            completion_rx,
+            Duration::from_secs(30),
+            &tx_prog,
+            transfer_id,
+        )
+        .await
+        {
+            let _ = sender_c
+                .send_control(&SessionMsg::FileCancel { transfer_id })
+                .await;
+        }
     });
 
     Some(ActiveUpload {
@@ -415,6 +452,56 @@ async fn start_file_upload_offer(
         started_at: Instant::now(),
         accept_tx: Some(accept_tx),
         ack_tx,
+        completion_tx,
         task,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_save_receipt_times_out_and_late_ack_keeps_failure() {
+        let transfer_id = 17;
+        let (transfer_tx, progress) = watch::channel(Some(FileTransferProgress {
+            transfer_id,
+            file_name: "example.txt".into(),
+            is_upload: true,
+            transferred_bytes: 0,
+            total_bytes: 32,
+            speed_mbps: 0.0,
+            status: TransferStatus::Transferring,
+        }));
+        let (completion_tx, completion_rx) = oneshot::channel();
+        let mut uploads = UploadCoordinator {
+            pending: None,
+            active: Some(ActiveUpload {
+                transfer_id,
+                file_name: "example.txt".into(),
+                total_size: 32,
+                acked_bytes: 0,
+                started_at: Instant::now(),
+                accept_tx: None,
+                ack_tx: watch::channel(0).0,
+                completion_tx,
+                task: tokio::spawn(async {}),
+            }),
+        };
+
+        assert!(
+            await_save_confirmation(
+                completion_rx,
+                Duration::from_millis(5),
+                &transfer_tx,
+                transfer_id,
+            )
+            .await
+        );
+        uploads.on_ack(transfer_id, 32, &transfer_tx);
+        assert!(matches!(
+            progress.borrow().as_ref().unwrap().status,
+            TransferStatus::Failed(_)
+        ));
+    }
 }

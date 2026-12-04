@@ -239,12 +239,18 @@ async fn cloud_desktop_rejects_wrong_pin_then_recovers_video_and_input_after_res
             .await
             .unwrap();
         local_input(&mut events, |event| matches!(event, InputEvent::ReleaseAll)).await;
-        session.cmd_tx.send(ViewerCmd::Disconnect).await.unwrap();
+        session.disconnect();
         session
             .phase_rx
             .wait_for(|phase| matches!(phase, ViewerPhase::Ended(_)))
             .await
             .unwrap();
+        loop {
+            let event = events.recv().await.expect("host events closed before disconnect");
+            if matches!(event, HostEvent::Ended(reason) if reason == "控制端已结束会话") {
+                break;
+            }
+        }
         dispatcher.abort();
         restarted.shutdown();
         restarted.wait().await.unwrap();

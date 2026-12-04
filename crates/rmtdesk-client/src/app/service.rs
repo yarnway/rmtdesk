@@ -274,7 +274,15 @@ impl RmtDeskApp {
         shared: Option<(String, String)>,
     ) -> Result<(), &'static str> {
         let language = self.config.language;
-        if self.service_change_busy() {
+        // Keep the old dispatcher from reserving an incoming session during the commit.
+        // Cancellation alone cannot interrupt a task synchronously waiting for this lock.
+        let host_slot = Arc::clone(&self.host_ctrl_slot);
+        let _admission = host_slot
+            .lock()
+            .ok()
+            .filter(|slot| slot.is_none() && self.viewer.is_none())
+            .ok_or(text!(language, ServiceChangeBusy))?;
+        if self.pending_consent.is_some() {
             return Err(text!(language, ServiceChangeBusy));
         }
         let mut next = self.config.clone();

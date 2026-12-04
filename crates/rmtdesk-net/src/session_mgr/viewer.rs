@@ -14,6 +14,7 @@ use rmtdesk_proto::signaling::{ActiveTransportKind, OsKind, TransportPreference}
 use crate::file_transfer::FileTransferProgress;
 use crate::heartbeat::SessionHeartbeat;
 use crate::signaling_client::SignalingClient;
+use crate::transport::TransportSender;
 use crate::viewer_media::{DecodedVideoFrame, ViewerMedia};
 
 use super::clipboard::ClipboardSync;
@@ -86,9 +87,15 @@ pub struct ViewerHandle {
     audio_requested: watch::Sender<bool>,
     audio_muted: Arc<AtomicBool>,
     audio_vol_bits: Arc<AtomicU32>,
+    disconnect: watch::Sender<bool>,
 }
 
 impl ViewerHandle {
+    /// Requests termination without queuing behind pointer, keyboard or file commands.
+    pub fn disconnect(&self) {
+        self.disconnect.send_replace(true);
+    }
+
     pub fn set_audio_enabled(&self, enabled: bool) {
         self.audio_requested.send_if_modified(|on| {
             let changed = *on != enabled;
@@ -113,6 +120,32 @@ impl ViewerHandle {
 pub struct ViewerAudioOptions {
     pub play_to_os: bool,
     pub enabled: bool,
+}
+
+pub(super) struct ViewerCommands {
+    queue: mpsc::Receiver<ViewerCmd>,
+    disconnect: watch::Receiver<bool>,
+}
+
+impl ViewerCommands {
+    pub(super) async fn recv(&mut self) -> Option<ViewerCmd> {
+        tokio::select! {
+            biased;
+            _ = wait_for_disconnect(&mut self.disconnect) => Some(ViewerCmd::Disconnect),
+            cmd = self.queue.recv() => cmd,
+        }
+    }
+}
+
+async fn wait_for_disconnect(disconnect: &mut watch::Receiver<bool>) {
+    let _ = disconnect.wait_for(|&requested| requested).await;
+}
+
+pub(super) async fn notify_peer_disconnected(sender: &TransportSender, reason: &str) {
+    let bye = SessionMsg::Bye {
+        reason: reason.into(),
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(750), sender.send_control(&bye)).await;
 }
 
 pub fn start_viewer_session(
@@ -146,6 +179,7 @@ pub fn start_viewer_session_with_audio(
 ) -> ViewerHandle {
     let quality = local_video_quality(quality);
     let (cmd_tx, cmd_rx) = mpsc::channel::<ViewerCmd>(256);
+    let (disconnect, requested_disconnect) = watch::channel(false);
     let (phase_tx, phase_rx) =
         watch::channel(ViewerPhase::Connecting(ViewerConnectStage::Locating));
     let (frame_tx, frame_rx) = watch::channel::<Option<DecodedVideoFrame>>(None);
@@ -171,7 +205,10 @@ pub fn start_viewer_session_with_audio(
         code,
         quality,
         transport_pref,
-        cmd_rx,
+        ViewerCommands {
+            queue: cmd_rx,
+            disconnect: requested_disconnect,
+        },
     ));
 
     ViewerHandle {
@@ -183,6 +220,7 @@ pub fn start_viewer_session_with_audio(
         audio_requested,
         audio_muted,
         audio_vol_bits,
+        disconnect,
     }
 }
 
@@ -225,7 +263,7 @@ async fn run_viewer_with_auto_reconnect(
     initial_code: String,
     mut quality: QualityPreset,
     initial_pref: TransportPreference,
-    mut cmd_rx: mpsc::Receiver<ViewerCmd>,
+    mut cmd_rx: ViewerCommands,
 ) {
     let mut initial_code = Zeroizing::new(initial_code);
     let mut reconnect_token: Option<[u8; 32]> = None;
@@ -372,7 +410,7 @@ fn coalesce_motion(
 
 pub(super) async fn cancellable<F: std::future::Future>(
     fut: F,
-    cmd_rx: &mut mpsc::Receiver<ViewerCmd>,
+    cmd_rx: &mut ViewerCommands,
 ) -> Option<F::Output> {
     tokio::pin!(fut);
     loop {
@@ -390,7 +428,7 @@ pub(super) async fn cancellable<F: std::future::Future>(
 async fn run_viewer_single_attempt(
     ctx: &ViewerSessionCtx,
     mut params: ViewerAttemptParams,
-    cmd_rx: &mut mpsc::Receiver<ViewerCmd>,
+    cmd_rx: &mut ViewerCommands,
 ) -> AttemptOutcome {
     let target_id = ctx.target_id;
     let play_audio_to_os = ctx.play_audio_to_os;
@@ -425,16 +463,25 @@ async fn run_viewer_single_attempt(
     };
 
     let initial_audio = *audio_requested.borrow_and_update();
-    if let Err(error) = sender
-        .send_control(&SessionMsg::SetAudioEnabled(initial_audio))
-        .await
+    match cancellable(
+        sender.send_control(&SessionMsg::SetAudioEnabled(initial_audio)),
+        cmd_rx,
+    )
+    .await
     {
-        return AttemptOutcome::UnexpectedDrop {
-            reason: format!("连接中断：{error}"),
-            reconnect_token: active_reconnect_token,
-            quality,
-            host_name,
-        };
+        Some(Ok(())) => {}
+        Some(Err(error)) => {
+            return AttemptOutcome::UnexpectedDrop {
+                reason: format!("连接中断：{error}"),
+                reconnect_token: active_reconnect_token,
+                quality,
+                host_name,
+            };
+        }
+        None => {
+            notify_peer_disconnected(&sender, "控制端已取消连接").await;
+            return AttemptOutcome::UserOrPeerEnded("已取消连接".into());
+        }
     }
     audio_muted.store(!(initial_audio && allow_audio), Ordering::Relaxed);
     // The UI may retain the last texture, but it cannot receive input until fresh video arrives.
@@ -447,22 +494,24 @@ async fn run_viewer_single_attempt(
             Some(Err(error)) => {
                 return AttemptOutcome::FatalError(format!("无法启动远端画面解码：{error}"));
             }
-            None => return AttemptOutcome::UserOrPeerEnded("已取消连接".into()),
+            None => {
+                notify_peer_disconnected(&sender, "控制端已取消连接").await;
+                return AttemptOutcome::UserOrPeerEnded("已取消连接".into());
+            }
         };
 
+    let (width, height) = monitors
+        .iter()
+        .find(|monitor| monitor.index == active_monitor)
+        .map(|monitor| (monitor.width, monitor.height))
+        .unwrap_or_default();
     let mut stats = ViewerStats {
         target_id,
         host_name: host_name.clone(),
         host_os,
         transport: transport_kind,
-        width: monitors
-            .get(active_monitor as usize)
-            .map(|m| m.width)
-            .unwrap_or(0),
-        height: monitors
-            .get(active_monitor as usize)
-            .map(|m| m.height)
-            .unwrap_or(0),
+        width,
+        height,
         fps: 0.0,
         bitrate_mbps: 0.0,
         rtt_ms: 0,
@@ -500,6 +549,7 @@ async fn run_viewer_single_attempt(
     let mut last_pli_sent: Option<Instant> = None;
     let mut heartbeat = SessionHeartbeat::new(Instant::now());
     let mut pending_command = None;
+    let mut locally_disconnected = false;
 
     let outcome = loop {
         tokio::select! {
@@ -597,6 +647,9 @@ async fn run_viewer_single_attempt(
                 audio_muted.store(!(*audio_requested.borrow() && stats.allow_audio), Ordering::Relaxed);
             }
             cmd = async {
+                if *cmd_rx.disconnect.borrow() || cmd_rx.disconnect.has_changed().is_err() {
+                    return Some(ViewerCmd::Disconnect);
+                }
                 match pending_command.take() {
                     Some(cmd) => Some(cmd),
                     None => cmd_rx.recv().await,
@@ -604,10 +657,19 @@ async fn run_viewer_single_attempt(
             } => {
                 match cmd {
                     Some(ViewerCmd::SendInput(ev)) => {
-                        let (ev, next) = coalesce_motion(ev, cmd_rx);
+                        let (ev, next) = coalesce_motion(ev, &mut cmd_rx.queue);
                         pending_command = next;
                         if stats.allow_control && (matches!(&ev, InputEvent::ReleaseAll) || frame_tx.borrow().is_some()) {
-                            if let Err(error) = sender.send_control(&SessionMsg::Input(ev)).await {
+                            let input = SessionMsg::Input(ev);
+                            let sent = tokio::select! {
+                                biased;
+                                _ = wait_for_disconnect(&mut cmd_rx.disconnect) => {
+                                    locally_disconnected = true;
+                                    break AttemptOutcome::UserOrPeerEnded("已结束远程会话".into());
+                                }
+                                sent = sender.send_control(&input) => sent,
+                            };
+                            if let Err(error) = sent {
                                 break AttemptOutcome::UnexpectedDrop {
                                     reason: format!("连接中断：{error}"),
                                     reconnect_token: active_reconnect_token,
@@ -649,7 +711,7 @@ async fn run_viewer_single_attempt(
                         };
                     }
                     Some(ViewerCmd::Disconnect) | None => {
-                        let _ = sender.send_control(&SessionMsg::Bye { reason: "控制端已结束会话".into() }).await;
+                        locally_disconnected = true;
                         break AttemptOutcome::UserOrPeerEnded("已结束远程会话".into());
                     }
                 }
@@ -740,7 +802,13 @@ async fn run_viewer_single_attempt(
         }
     };
 
+    audio_muted.store(true, Ordering::Relaxed);
     uploads.shutdown(transfer_tx).await;
+    if locally_disconnected {
+        notify_peer_disconnected(&sender, "控制端已结束会话").await;
+    }
+    drop(receiver);
+    drop(sender);
     media.shutdown().await;
     outcome
 }
@@ -748,6 +816,23 @@ async fn run_viewer_single_attempt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn disconnect_takes_priority_over_a_full_user_command_queue() {
+        let (send, queue) = mpsc::channel(1);
+        let (stop, disconnect) = watch::channel(false);
+        let mut commands = ViewerCommands { queue, disconnect };
+        send.try_send(ViewerCmd::SendInput(InputEvent::ReleaseAll))
+            .unwrap();
+        assert!(send.try_send(ViewerCmd::Disconnect).is_err());
+
+        stop.send_replace(true);
+        assert!(matches!(commands.recv().await, Some(ViewerCmd::Disconnect)));
+        assert!(matches!(
+            commands.queue.try_recv(),
+            Ok(ViewerCmd::SendInput(InputEvent::ReleaseAll)),
+        ));
+    }
 
     #[test]
     fn queued_pointer_moves_stop_at_the_next_reliable_input() {
