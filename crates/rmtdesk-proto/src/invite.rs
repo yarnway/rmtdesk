@@ -125,6 +125,8 @@ pub struct ReconnectGrant {
     pub allow_control: bool,
     pub allow_audio: bool,
     pub monitor_index: u32,
+    /// `None` permits viewer-side display switching. A specific display is host-only.
+    pub restricted_display: Option<u32>,
 }
 
 struct StoredReconnectToken {
@@ -211,6 +213,7 @@ pub struct InviteManager {
     active: Option<Invitation>,
     permanent_code: Option<String>,
     reconnect_token: Option<StoredReconnectToken>,
+    authorization_revision: u64,
     failures: Vec<(Option<DeviceId>, Instant)>,
 }
 
@@ -223,6 +226,7 @@ impl Default for InviteManager {
             active: None,
             permanent_code: None,
             reconnect_token: None,
+            authorization_revision: 0,
             failures: Vec::new(),
         }
     }
@@ -234,10 +238,10 @@ impl InviteManager {
     }
 
     pub fn set_allow_remote_assist(&mut self, allow: bool) {
-        self.allow_remote_assist = allow;
-        if !allow {
-            self.reconnect_token = None;
+        if self.allow_remote_assist != allow {
+            self.invalidate_authorization();
         }
+        self.allow_remote_assist = allow;
     }
 
     pub fn allow_remote_assist(&self) -> bool {
@@ -246,10 +250,19 @@ impl InviteManager {
 
     pub fn set_auth_policy(&mut self, mode: ConnectAuthMode, code_kind: CodeVerificationKind) {
         if self.auth_mode != mode || self.code_kind != code_kind {
-            self.reconnect_token = None;
+            self.invalidate_authorization();
         }
         self.auth_mode = mode;
         self.code_kind = code_kind;
+    }
+
+    pub fn authorization_revision(&self) -> u64 {
+        self.authorization_revision
+    }
+
+    fn invalidate_authorization(&mut self) {
+        self.authorization_revision = self.authorization_revision.wrapping_add(1);
+        self.reconnect_token = None;
     }
 
     pub fn auth_mode(&self) -> ConnectAuthMode {
@@ -362,7 +375,7 @@ impl InviteManager {
             }
         });
         if self.permanent_code != code {
-            self.reconnect_token = None;
+            self.invalidate_authorization();
             self.permanent_code = code;
         }
     }
@@ -467,6 +480,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_approval_revision_changes_only_when_access_policy_changes() {
+        let mut invites = InviteManager::new();
+        let original = invites.authorization_revision();
+        invites.generate();
+        invites.set_allow_remote_assist(true);
+        assert_eq!(invites.authorization_revision(), original);
+
+        invites.set_allow_remote_assist(false);
+        invites.set_allow_remote_assist(true);
+        assert_ne!(invites.authorization_revision(), original);
+        let current = invites.authorization_revision();
+        invites.set_permanent_code(Some("test-code".into()));
+        assert_ne!(invites.authorization_revision(), current);
+    }
+
+    #[test]
     fn cloud_pin_failures_are_scoped_and_do_not_block_reconnect() {
         let mut invites = InviteManager::new();
         let viewer = DeviceId(100_000_001);
@@ -478,6 +507,7 @@ mod tests {
                 allow_control: true,
                 allow_audio: false,
                 monitor_index: 0,
+                restricted_display: None,
             },
         );
 

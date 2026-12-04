@@ -104,6 +104,7 @@ async fn e2e_direct_p2p_hw_h264_audio_file_transfer_and_seamless_reconnect() {
                         file_receive_dir: rdir,
                         auto_clipboard: false,
                         allow_file_transfer: true,
+                        live_file_permission: None,
                         auto_accept: true,
                         auto_accept_allow_control: true,
                         auto_accept_allow_audio: true,
@@ -442,12 +443,14 @@ async fn e2e_udp_relay_and_tcp_relay_tiers_and_unattended_password() {
     let transfer_fixture = tempfile::tempdir().unwrap();
     let receive_dir = transfer_fixture.path().join("received");
     let host_receive_dir = receive_dir.clone();
+    let (file_permission, file_permission_rx) = watch::channel(true);
     tokio::spawn(async move {
         let mut keep_ctrl_txs = Vec::new();
         while let Some(pair) = host_incoming.recv().await {
             let id = Arc::clone(&host_id_c);
             let inv = Arc::clone(&invites_c);
             let receive_dir = host_receive_dir.clone();
+            let live_file_permission = Some(file_permission_rx.clone());
             let (ev_tx, _ev_rx) = mpsc::channel::<HostEvent>(16);
             let (ctrl_tx, ctrl_rx) = mpsc::channel::<HostControlCmd>(16);
             keep_ctrl_txs.push(ctrl_tx);
@@ -465,6 +468,7 @@ async fn e2e_udp_relay_and_tcp_relay_tiers_and_unattended_password() {
                         file_receive_dir: watch::channel(receive_dir).1,
                         auto_clipboard: false,
                         allow_file_transfer: true,
+                        live_file_permission,
                         auto_accept: false,
                         auto_accept_allow_control: true,
                         auto_accept_allow_audio: false,
@@ -551,6 +555,19 @@ async fn e2e_udp_relay_and_tcp_relay_tiers_and_unattended_password() {
             assert_eq!(std::fs::read(receive_dir.join("replacement.bin")).unwrap(), contents);
             assert_eq!(std::fs::read_dir(&receive_dir).unwrap().count(), 1);
             assert!(matches!(*viewer.phase_rx.borrow(), ViewerPhase::Streaming(_)));
+
+            file_permission.send_replace(false);
+            let denied = transfer_fixture.path().join("denied.bin");
+            std::fs::write(&denied, b"local transfer fixture").unwrap();
+            viewer.cmd_tx.send(ViewerCmd::SendFile(denied)).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(10), viewer.transfer_rx.wait_for(|progress| {
+                progress.as_ref().is_some_and(|p| {
+                    p.file_name == "denied.bin" && matches!(p.status, TransferStatus::Failed(_))
+                })
+            })).await.expect("revoked file permission should reject a new upload").unwrap();
+            assert!(!receive_dir.join("denied.bin").exists());
+            assert!(matches!(*viewer.phase_rx.borrow(), ViewerPhase::Streaming(_)));
+
         }
 
         viewer.cmd_tx.send(ViewerCmd::Disconnect).await.unwrap();
@@ -589,14 +606,14 @@ async fn e2e_multi_monitor_switch_all_displays_and_refresh() {
 
     let host_id_c = Arc::clone(&host_id);
     let invites_c = Arc::clone(&invites);
+    let (host_controls, mut controls) = mpsc::channel(4);
     tokio::spawn(async move {
-        let mut keep_ctrl_txs = Vec::new();
         while let Some(pair) = host_incoming.recv().await {
             let id = Arc::clone(&host_id_c);
             let inv = Arc::clone(&invites_c);
             let (ev_tx, _ev_rx) = mpsc::channel::<HostEvent>(32);
             let (ctrl_tx, ctrl_rx) = mpsc::channel::<HostControlCmd>(16);
-            keep_ctrl_txs.push(ctrl_tx);
+            host_controls.send(ctrl_tx).await.unwrap();
             tokio::spawn(async move {
                 let _ = run_host_session(
                     id,
@@ -608,6 +625,7 @@ async fn e2e_multi_monitor_switch_all_displays_and_refresh() {
                         file_receive_dir: watch::channel(std::env::temp_dir()).1,
                         auto_clipboard: false,
                         allow_file_transfer: true,
+                        live_file_permission: None,
                         auto_accept: true,
                         auto_accept_allow_control: true,
                         auto_accept_allow_audio: false,
@@ -719,6 +737,26 @@ async fn e2e_multi_monitor_switch_all_displays_and_refresh() {
     } else {
         panic!("expected active streaming phase");
     }
+
+    // When the host limits sharing to a specific display, remote commands and reconnect
+    // must not restore the all-displays grant.
+    let host_control = controls.recv().await.unwrap();
+    host_control.send(HostControlCmd::SwitchMonitor(1)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), viewer.phase_rx.wait_for(|phase| {
+        matches!(phase, ViewerPhase::Streaming(stats) if stats.active_monitor == 1 && stats.monitors.len() == 1)
+    })).await.expect("scope narrowing was not announced").unwrap();
+
+    viewer.cmd_tx.send(ViewerCmd::SwitchMonitor(0)).await.unwrap();
+    viewer.cmd_tx.send(ViewerCmd::RefreshMonitors).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(matches!(
+        &*viewer.phase_rx.borrow(),
+        ViewerPhase::Streaming(stats) if stats.active_monitor == 1 && stats.monitors.len() == 1
+    ));
+    viewer.cmd_tx.send(ViewerCmd::SimulateLinkDrop).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), viewer.phase_rx.wait_for(|phase| {
+        matches!(phase, ViewerPhase::Streaming(stats) if stats.reconnect_count > 0 && stats.active_monitor == 1 && stats.monitors.len() == 1)
+    })).await.expect("reconnect lost the single-screen grant").unwrap();
 
     viewer.cmd_tx.send(ViewerCmd::Disconnect).await.unwrap();
     tokio::time::sleep(Duration::from_millis(120)).await;

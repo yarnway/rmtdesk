@@ -51,7 +51,7 @@ impl RmtDeskApp {
                     ui,
                     p,
                     Icon::Network,
-                    text!(language, CrossNetworkAccess),
+                    text!(language, PublicNetworkAccess),
                     expanded,
                 )
             })

@@ -139,10 +139,22 @@ pub fn verify_device_signature(
     if derived != *expected_id {
         return Err(ProtoError::DeviceIdMismatch);
     }
-    let verifying_key =
-        VerifyingKey::from_bytes(public_key_bytes).map_err(|_| ProtoError::InvalidPublicKey)?;
+    let verifying_key = decode_device_public_key(public_key_bytes)?;
     let sig = Signature::from_bytes(signature_bytes);
     verifying_key
         .verify_strict(message, &sig)
         .map_err(|_| ProtoError::InvalidSignature)
+}
+
+/// Checks that an enrollment key can authenticate an Ed25519 device.
+pub fn validate_device_public_key(public_key: &[u8; 32]) -> Result<(), ProtoError> {
+    decode_device_public_key(public_key).map(drop)
+}
+
+fn decode_device_public_key(public_key: &[u8; 32]) -> Result<VerifyingKey, ProtoError> {
+    let key = VerifyingKey::from_bytes(public_key).map_err(|_| ProtoError::InvalidPublicKey)?;
+    if key.is_weak() {
+        return Err(ProtoError::InvalidPublicKey);
+    }
+    Ok(key)
 }

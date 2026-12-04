@@ -373,6 +373,9 @@ fn host_capture_encode_thread(
                                     target_bitrate,
                                 );
                                 force_key = true;
+                            } else {
+                                warn!(monitor_index, "selected display cannot be captured");
+                                return;
                             }
                         }
                         CaptureSource::SyntheticDual => {

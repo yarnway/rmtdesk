@@ -2620,7 +2620,7 @@ dependencies = [
 
 [[package]]
 name = "rmtdesk-client"
-version = "1.1.6"
+version = "1.1.8"
 dependencies = [
  "clap",
  "eframe",
@@ -2640,7 +2640,7 @@ dependencies = [
 
 [[package]]
 name = "rmtdesk-ffi"
-version = "1.1.6"
+version = "1.1.8"
 dependencies = [
  "cc",
  "rmtdesk-proto",
@@ -2649,7 +2649,7 @@ dependencies = [
 
 [[package]]
 name = "rmtdesk-net"
-version = "1.1.6"
+version = "1.1.8"
 dependencies = [
  "bincode",
  "rand",
@@ -2669,11 +2669,12 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]
 name = "rmtdesk-proto"
-version = "1.1.6"
+version = "1.1.8"
 dependencies = [
  "bincode",
  "chacha20poly1305",
@@ -2685,11 +2686,12 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
 name = "rmtdesk-server"
-version = "1.1.6"
+version = "1.1.8"
 dependencies = [
  "bincode",
  "clap",

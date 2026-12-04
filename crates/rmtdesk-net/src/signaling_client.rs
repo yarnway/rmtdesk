@@ -13,7 +13,7 @@ use rmtdesk_proto::identity::{DeviceId, DeviceIdentity};
 use rmtdesk_proto::now_ms;
 use rmtdesk_proto::signaling::{
     cloud_registration_transcript, decode_udp_probe, encode_udp_probe, ClientToServer, OsKind, ServerToClient,
-    SignalingErrorCode, TransportPreference, UdpProbePacket,
+    SignalingErrorCode, TransportPreference, UdpProbePacket, MAX_CLOUD_SIGNALING_MSG,
 };
 
 use crate::{proxy::{connect_signaling, HttpTunnel, ProxyMode}, tcp_framing::TcpFrameReader, NetError};
@@ -342,7 +342,8 @@ async fn write_msg<W: AsyncWriteExt + Unpin>(
     w: &mut W,
     msg: &ClientToServer,
 ) -> std::io::Result<()> {
-    let mut frame = vec![0u8; 4];
+    let mut frame = Vec::with_capacity(128);
+    frame.extend_from_slice(&[0; 4]);
     bincode::serialize_into(&mut frame, msg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let payload_len = (frame.len() - 4) as u32;
@@ -359,10 +360,7 @@ async fn read_msg<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut TcpFrameReader<R>,
 ) -> Result<ServerToClient, NetError> {
     let payload = reader.recv().await?;
-    Ok(rmtdesk_proto::deserialize_bounded(
-        &payload,
-        MAX_SIGNALING_MSG,
-    )?)
+    Ok(rmtdesk_proto::deserialize_bounded(&payload, payload.len())?)
 }
 
 struct Registration {
@@ -384,7 +382,7 @@ async fn register_cloud(
         Duration::from_secs(14), connect_cloud(address, proxy),
     ).await.map_err(|_| NetError::Timeout)??;
     let (reader, mut writer) = split_tls(stream);
-    let mut reader = TcpFrameReader::new(reader, MAX_SIGNALING_MSG);
+    let mut reader = TcpFrameReader::new(reader, MAX_CLOUD_SIGNALING_MSG);
     let public_key = identity.public_key_bytes();
     write_msg(&mut writer, &ClientToServer::CloudRegister {
         public_key,
@@ -649,7 +647,9 @@ async fn run_signaling_loop(
 }
 
 async fn wait_or_shutdown(cmd_rx: &mut mpsc::Receiver<SignalCmd>, delay_ms: u64) -> bool {
-    let sleep = tokio::time::sleep(Duration::from_millis(delay_ms));
+    let jitter_range = delay_ms / 4;
+    let jitter = rand::random::<u64>() % (jitter_range + 1);
+    let sleep = tokio::time::sleep(Duration::from_millis(delay_ms - jitter));
     tokio::pin!(sleep);
     loop {
         tokio::select! {

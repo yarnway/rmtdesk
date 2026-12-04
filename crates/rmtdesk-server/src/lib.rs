@@ -169,18 +169,20 @@ pub async fn write_signal_msg<W: AsyncWriteExt + Unpin, T: serde::Serialize>(
     writer: &mut W,
     msg: &T,
 ) -> std::io::Result<()> {
-    let payload = bincode::serialize(msg)
+    let mut frame = Vec::with_capacity(128);
+    frame.extend_from_slice(&[0; 4]);
+    bincode::serialize_into(&mut frame, msg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    if payload.len() > MAX_SIGNALING_MSG {
+    let payload_len = frame.len() - 4;
+    if payload_len > MAX_SIGNALING_MSG {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "signaling message too large",
         ));
     }
-    let len_prefix = (payload.len() as u32).to_be_bytes();
+    frame[..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
     tokio::time::timeout(WRITE_TIMEOUT, async {
-        writer.write_all(&len_prefix).await?;
-        writer.write_all(&payload).await?;
+        writer.write_all(&frame).await?;
         writer.flush().await
     })
     .await

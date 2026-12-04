@@ -1,10 +1,11 @@
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use hkdf::Hkdf;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::Sha256;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
 use crate::identity::DeviceId;
 use crate::ProtoError;
@@ -79,17 +80,15 @@ impl Default for ReplayWindow {
 }
 
 impl ReplayWindow {
-    fn check_and_mark(&mut self, seq: u64) -> bool {
-        if seq == 0 || self.highest.saturating_sub(seq) >= REPLAY_WINDOW_SIZE as u64 {
-            return false;
-        }
-        let slot = &mut self.seen[(seq % REPLAY_WINDOW_SIZE as u64) as usize];
-        if *slot == seq {
-            return false;
-        }
-        *slot = seq;
+    fn accepts(&self, seq: u64) -> bool {
+        seq != 0
+            && self.highest.saturating_sub(seq) < REPLAY_WINDOW_SIZE as u64
+            && self.seen[(seq % REPLAY_WINDOW_SIZE as u64) as usize] != seq
+    }
+
+    fn mark_authenticated(&mut self, seq: u64) {
+        self.seen[(seq % REPLAY_WINDOW_SIZE as u64) as usize] = seq;
         self.highest = self.highest.max(seq);
-        true
     }
 }
 
@@ -105,13 +104,14 @@ impl TxCipher {
         let seq = self.tx_seq;
         self.tx_seq = self.tx_seq.checked_add(1).ok_or(ProtoError::EncryptError)?;
         let nonce_bytes = SessionCipher::make_nonce(self.tx_dir, seq);
-        let ct = self
-            .tx
-            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
-            .map_err(|_| ProtoError::EncryptError)?;
-        let mut out = Vec::with_capacity(8 + ct.len());
+        let mut out = Vec::with_capacity(8 + plaintext.len() + 16);
         out.extend_from_slice(&seq.to_le_bytes());
-        out.extend_from_slice(&ct);
+        out.extend_from_slice(plaintext);
+        let tag = self
+            .tx
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), b"", &mut out[8..])
+            .map_err(|_| ProtoError::EncryptError)?;
+        out.extend_from_slice(&tag);
         Ok(out)
     }
 }
@@ -132,6 +132,9 @@ impl RxCipher {
         seq_bytes.copy_from_slice(&packet[..8]);
         let seq = u64::from_le_bytes(seq_bytes);
 
+        if !self.rx_window.accepts(seq) {
+            return Err(ProtoError::ReplayDetected(seq));
+        }
         let nonce_bytes = SessionCipher::make_nonce(self.rx_dir, seq);
         let pt = self
             .rx
@@ -139,9 +142,7 @@ impl RxCipher {
             .map_err(|_| ProtoError::DecryptError)?;
 
         // Update replay window ONLY after Poly1305 authentication succeeds!
-        if !self.rx_window.check_and_mark(seq) {
-            return Err(ProtoError::ReplayDetected(seq));
-        }
+        self.rx_window.mark_authenticated(seq);
         Ok(pt)
     }
 }
@@ -164,27 +165,27 @@ impl SessionCipher {
         salt[32..].copy_from_slice(host_nonce);
 
         let hk = Hkdf::<Sha256>::new(Some(&salt), shared_secret);
-        let mut v2h = [0u8; 32];
-        let mut h2v = [0u8; 32];
-        hk.expand(KEY_INFO_VIEWER_TO_HOST, &mut v2h)
+        let mut v2h = Zeroizing::new([0u8; 32]);
+        let mut h2v = Zeroizing::new([0u8; 32]);
+        hk.expand(KEY_INFO_VIEWER_TO_HOST, &mut *v2h)
             .expect("32-byte key expand");
-        hk.expand(KEY_INFO_HOST_TO_VIEWER, &mut h2v)
+        hk.expand(KEY_INFO_HOST_TO_VIEWER, &mut *h2v)
             .expect("32-byte key expand");
 
         let (tx_key, rx_key, tx_dir, rx_dir) = if is_host {
-            (h2v, v2h, 0x02u8, 0x01u8)
+            (&h2v, &v2h, 0x02u8, 0x01u8)
         } else {
-            (v2h, h2v, 0x01u8, 0x02u8)
+            (&v2h, &h2v, 0x01u8, 0x02u8)
         };
 
         Self {
             tx: TxCipher {
-                tx: ChaCha20Poly1305::new(Key::from_slice(&tx_key)),
+                tx: ChaCha20Poly1305::new(Key::from_slice(&tx_key[..])),
                 tx_dir,
                 tx_seq: 1,
             },
             rx: RxCipher {
-                rx: ChaCha20Poly1305::new(Key::from_slice(&rx_key)),
+                rx: ChaCha20Poly1305::new(Key::from_slice(&rx_key[..])),
                 rx_dir,
                 rx_window: ReplayWindow::default(),
             },
@@ -229,18 +230,49 @@ mod tests {
             receiver.open(&sender.seal(b"media").unwrap()).unwrap();
         }
         assert_eq!(receiver.open(&delayed).unwrap(), b"heartbeat");
-        assert!(matches!(receiver.open(&delayed), Err(ProtoError::ReplayDetected(1))));
+        assert!(matches!(
+            receiver.open(&delayed),
+            Err(ProtoError::ReplayDetected(1))
+        ));
     }
 
     #[test]
     fn evicting_a_slot_does_not_accept_old_sequences() {
         let mut window = ReplayWindow::default();
-        assert!(window.check_and_mark(1));
-        assert!(window.check_and_mark(2));
-        assert!(window.check_and_mark(REPLAY_WINDOW_SIZE as u64 + 1));
-        assert!(!window.check_and_mark(1));
-        assert!(!window.check_and_mark(2));
-        assert!(window.check_and_mark(3));
+        window.mark_authenticated(1);
+        window.mark_authenticated(2);
+        window.mark_authenticated(REPLAY_WINDOW_SIZE as u64 + 1);
+        assert!(!window.accepts(1));
+        assert!(!window.accepts(2));
+        assert!(window.accepts(3));
+    }
+
+    #[test]
+    fn seal_matches_existing_wire_format_and_failed_authentication_does_not_mark_sequence() {
+        let mut host = SessionCipher::derive(&[1; 32], &[2; 32], &[3; 32], true);
+        let mut viewer = SessionCipher::derive(&[1; 32], &[2; 32], &[3; 32], false);
+        let expected = host
+            .tx
+            .tx
+            .encrypt(
+                Nonce::from_slice(&SessionCipher::make_nonce(2, 1)),
+                b"remote frame".as_slice(),
+            )
+            .unwrap();
+        let frame = host.seal(b"remote frame").unwrap();
+        assert_eq!(&frame[..8], &1u64.to_le_bytes());
+        assert_eq!(&frame[8..], expected);
+        let mut corrupted = frame.clone();
+        *corrupted.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            viewer.open(&corrupted),
+            Err(ProtoError::DecryptError)
+        ));
+        assert_eq!(viewer.open(&frame).unwrap(), b"remote frame");
+        assert!(matches!(
+            viewer.open(&frame),
+            Err(ProtoError::ReplayDetected(1))
+        ));
     }
 
     #[test]

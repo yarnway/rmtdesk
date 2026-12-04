@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, Mutex};
 use tracing::info;
+use zeroize::{Zeroize, Zeroizing};
 
 use rmtdesk_ffi::platform::computer_name;
 use rmtdesk_proto::crypto::{build_handshake_transcript, EphemeralKeyPair, SessionCipher};
@@ -32,6 +33,7 @@ pub(super) struct HostAuthSuccess {
     pub reconnect_grant: Option<ReconnectGrant>,
     pub requested_quality: QualityPreset,
     pub monitors: Vec<MonitorInfo>,
+    pub authorization_revision: u64,
 }
 
 pub(super) async fn host_handshake_and_auth(
@@ -74,6 +76,7 @@ pub(super) async fn host_handshake_and_auth(
     }
 
     let host_eph = EphemeralKeyPair::generate();
+    let shared = Zeroizing::new(host_eph.diffie_hellman(&viewer_ephemeral_pk)?);
     let transcript = build_handshake_transcript(
         &target_id,
         &viewer_ephemeral_pk,
@@ -92,8 +95,8 @@ pub(super) async fn host_handshake_and_auth(
         })
         .await?;
 
-    let shared = host_eph.diffie_hellman(&viewer_ephemeral_pk)?;
     let cipher = SessionCipher::derive(&shared, &viewer_nonce, &host_eph.nonce, true);
+    drop(shared);
     let EncryptedTransport {
         kind: transport_kind,
         sender,
@@ -110,7 +113,11 @@ pub(super) async fn host_handshake_and_auth(
             quality,
             reconnect_token,
             ..
-        } => (code, local_video_quality(quality), reconnect_token),
+        } => (
+            Zeroizing::new(code),
+            local_video_quality(quality),
+            reconnect_token,
+        ),
         _ => {
             let _ = sender
                 .send_control(&SessionMsg::AuthRejected {
@@ -122,8 +129,10 @@ pub(super) async fn host_handshake_and_auth(
     };
 
     // Keep the invites lock strictly synchronous and drop it before any network/channel .await!
+    let authorization_revision;
     let auth_result: Result<(AuthGrantKind, Option<ReconnectGrant>), (String, bool)> = {
         let mut inv = invites.lock().await;
+        authorization_revision = inv.authorization_revision();
         if let Some(ref tok) = reconnect_token_in {
             if let Some(rg) = inv.verify_reconnect_token(pair.from_device_id, tok) {
                 info!("seamless reconnect token verified, resuming session immediately");
@@ -139,6 +148,7 @@ pub(super) async fn host_handshake_and_auth(
             }
         }
     };
+    drop(submitted_code);
 
     let (grant_kind, reconnect_grant) = match auth_result {
         Ok(ok) => ok,
@@ -162,7 +172,7 @@ pub(super) async fn host_handshake_and_auth(
     if grant_kind != AuthGrantKind::ReconnectToken {
         sender
             .send_control(&SessionMsg::AuthWaiting {
-                monitors: monitors.clone(),
+                monitors: Vec::new(),
                 host_name: computer_name(),
                 host_os: OsKind::current(),
             })
@@ -177,6 +187,7 @@ pub(super) async fn host_handshake_and_auth(
         reconnect_grant,
         requested_quality,
         monitors,
+        authorization_revision,
     })
 }
 
@@ -217,7 +228,7 @@ fn drop_or_fatal(
 pub(super) async fn viewer_handshake_and_auth(
     signaling: &Arc<SignalingClient>,
     target_id: DeviceId,
-    params: &ViewerAttemptParams,
+    params: &mut ViewerAttemptParams,
     phase_tx: &tokio::sync::watch::Sender<ViewerPhase>,
     cmd_rx: &mut mpsc::Receiver<ViewerCmd>,
 ) -> Result<ViewerSessionStart, AttemptOutcome> {
@@ -388,12 +399,13 @@ pub(super) async fn viewer_handshake_and_auth(
         ));
     }
 
-    let Ok(shared) = viewer_eph.diffie_hellman(&host_eph_pk) else {
+    let Ok(shared) = viewer_eph.diffie_hellman(&host_eph_pk).map(Zeroizing::new) else {
         return Err(AttemptOutcome::FatalError(
             "密钥协商失败（无效的远端公钥）".into(),
         ));
     };
     let cipher = SessionCipher::derive(&shared, &viewer_eph.nonce, &host_nonce, false);
+    drop(shared);
     let EncryptedTransport {
         kind: transport_kind,
         sender,
@@ -404,15 +416,23 @@ pub(super) async fn viewer_handshake_and_auth(
         let _ = phase_tx.send(ViewerPhase::Connecting(ViewerConnectStage::Verifying));
     }
     // 2. Submit encrypted auth (verification code OR seamless reconnect token)
-    if let Err(e) = sender
-        .send_control(&SessionMsg::AuthSubmit {
-            code: params.code.clone(),
-            quality,
-            viewer_os: OsKind::current(),
-            reconnect_token: reconnect_token_in,
-        })
-        .await
+    let mut auth = SessionMsg::AuthSubmit {
+        code: std::mem::take(&mut *params.code),
+        quality,
+        viewer_os: OsKind::current(),
+        reconnect_token: reconnect_token_in,
+    };
+    let sent = sender.send_control(&auth).await;
+    if let SessionMsg::AuthSubmit {
+        code,
+        reconnect_token,
+        ..
+    } = &mut auth
     {
+        code.zeroize();
+        reconnect_token.zeroize();
+    }
+    if let Err(e) = sent {
         return Err(drop_or_fatal(
             reconnect_token_in,
             e.to_string(),

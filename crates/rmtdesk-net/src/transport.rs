@@ -2,16 +2,17 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tracing::{debug, info};
+use zeroize::Zeroizing;
 
 use rmtdesk_proto::crypto::{RxCipher, SessionCipher, TxCipher};
 use rmtdesk_proto::session::{HandshakeMsg, SessionMsg};
 use rmtdesk_proto::signaling::{
     unwrap_udp_relay, wrap_udp_relay, ActiveTransportKind, ClientToServer, ServerToClient,
-    TransportPreference,
+    TransportPreference, MAX_CLOUD_SIGNALING_MSG,
 };
 use rmtdesk_proto::{deserialize_bounded, MAX_FRAME_LEN};
 
@@ -67,7 +68,7 @@ pub struct TransportReceiver {
 
 impl TransportSender {
     pub async fn send_control(&self, msg: &SessionMsg) -> Result<(), NetError> {
-        let plain = bincode::serialize(msg).map_err(rmtdesk_proto::ProtoError::from)?;
+        let plain = Zeroizing::new(bincode::serialize(msg).map_err(rmtdesk_proto::ProtoError::from)?);
         match &self.inner {
             TransportTxInner::Udp { raw, cipher } => {
                 let sealed = cipher.lock().await.seal(&plain)?;
@@ -103,7 +104,8 @@ impl TransportReceiver {
                 .take()
                 .expect("packet ready for decryption");
             let plain = match self.cipher.open(&sealed) {
-                Ok(p) => p,
+                Ok(p) => Zeroizing::new(p),
+                Err(e) if matches!(self.raw, RawReceiver::Tcp(_)) => return Err(e.into()),
                 Err(e) => {
                     debug!("dropping invalid/replayed packet: {e}");
                     continue;
@@ -447,10 +449,16 @@ async fn bind_tcp_relay(
     bind_msg: ClientToServer,
     session_id: u64,
 ) -> Result<(), NetError> {
-    let payload = bincode::serialize(&bind_msg).map_err(rmtdesk_proto::ProtoError::from)?;
-    let mut frame = Vec::with_capacity(4 + payload.len());
-    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&payload);
+    let max_reply = if matches!(bind_msg, ClientToServer::CloudRelayBind { .. }) {
+        MAX_CLOUD_SIGNALING_MSG
+    } else {
+        64 * 1024
+    };
+    let mut frame = Vec::with_capacity(128);
+    frame.extend_from_slice(&[0; 4]);
+    bincode::serialize_into(&mut frame, &bind_msg).map_err(rmtdesk_proto::ProtoError::from)?;
+    let payload_len = (frame.len() - 4) as u32;
+    frame[..4].copy_from_slice(&payload_len.to_be_bytes());
     tokio::time::timeout(TCP_RELAY_TIMEOUT, async {
         stream.write_all(&frame).await?;
         stream.flush().await
@@ -458,20 +466,11 @@ async fn bind_tcp_relay(
         .await
         .map_err(|_| NetError::Timeout)??;
 
-    // Wait for ServerToClient::RelayReady
-    let mut len_buf = [0u8; 4];
-    tokio::time::timeout(TCP_RELAY_TIMEOUT, stream.read_exact(&mut len_buf))
+    let mut reader = TcpFrameReader::new(stream, max_reply);
+    let payload = tokio::time::timeout(TCP_RELAY_TIMEOUT, reader.recv())
         .await
         .map_err(|_| NetError::Timeout)??;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > 65536 {
-        return Err(NetError::Signaling("invalid relay handshake frame".into()));
-    }
-    let mut buf = vec![0u8; len];
-    tokio::time::timeout(TCP_RELAY_TIMEOUT, stream.read_exact(&mut buf))
-        .await
-        .map_err(|_| NetError::Timeout)??;
-    let resp: ServerToClient = deserialize_bounded(&buf, 65536)?;
+    let resp: ServerToClient = deserialize_bounded(&payload, payload.len())?;
     match resp {
         ServerToClient::RelayReady { session_id: sid } if sid == session_id => Ok(()),
         ServerToClient::PairError { message, .. } => Err(NetError::Rejected(message)),

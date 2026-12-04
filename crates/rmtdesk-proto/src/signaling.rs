@@ -7,6 +7,7 @@ use crate::identity::DeviceId;
 pub const DEFAULT_SERVER_PORT: u16 = 21116;
 pub const CLOUD_SERVER_PORT: u16 = 443;
 pub const CLOUD_ALPN: &[u8] = b"rmtdesk-cloud/1";
+pub const MAX_CLOUD_SIGNALING_MSG: usize = 1024;
 
 /// Domain separation prevents a cloud registration challenge from being reused as a session signature.
 pub fn cloud_registration_transcript(

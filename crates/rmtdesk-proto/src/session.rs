@@ -9,7 +9,7 @@ pub const ALL_MONITORS_INDEX: u32 = u32::MAX;
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QualityPreset {
     #[default]
-    Auto,     // Dynamically adjusts resolution, FPS & bitrate by live RTT/loss (720p30 <-> 1080p60 <-> 1440p60)
+    Auto, // Dynamically adjusts resolution, FPS & bitrate by live RTT/loss (720p30 <-> 1080p60 <-> 1440p60)
     Fast,     // 1280x720 @ 30fps, 2.5 Mbps
     Balanced, // 1920x1080 @ 60fps, 12 Mbps
     Detail,   // 2560x1440 @ 60fps, 24 Mbps
@@ -150,11 +150,31 @@ pub enum ShortcutKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum InputEvent {
-    MouseMove { nx: f32, ny: f32 },
-    MouseMoveRelative { dx: i32, dy: i32 },
-    MouseButton { button: u8, pressed: bool, nx: f32, ny: f32 },
-    MouseWheel { delta_x: i32, delta_y: i32, nx: f32, ny: f32 },
-    Key { vk: u16, extended: bool, pressed: bool },
+    MouseMove {
+        nx: f32,
+        ny: f32,
+    },
+    MouseMoveRelative {
+        dx: i32,
+        dy: i32,
+    },
+    MouseButton {
+        button: u8,
+        pressed: bool,
+        nx: f32,
+        ny: f32,
+    },
+    MouseWheel {
+        delta_x: i32,
+        delta_y: i32,
+        nx: f32,
+        ny: f32,
+    },
+    Key {
+        vk: u16,
+        extended: bool,
+        pressed: bool,
+    },
     Shortcut(ShortcutKind),
     ReleaseAll,
 }
@@ -186,7 +206,7 @@ pub enum HandshakeMsg {
 }
 
 /// AEAD-encrypted peer-to-peer session messages.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum SessionMsg {
     AuthSubmit {
         code: String,
@@ -281,6 +301,39 @@ pub enum SessionMsg {
     },
 }
 
+// Session messages may carry credentials, keystrokes or private media.
+impl std::fmt::Debug for SessionMsg {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::AuthSubmit { .. } => "AuthSubmit",
+            Self::AuthWaiting { .. } => "AuthWaiting",
+            Self::AuthRejected { .. } => "AuthRejected",
+            Self::SessionStarted { .. } => "SessionStarted",
+            Self::VideoFrame { .. } => "VideoFrame",
+            Self::AudioFrame { .. } => "AudioFrame",
+            Self::SetAudioEnabled(..) => "SetAudioEnabled",
+            Self::RequestKeyframe => "RequestKeyframe",
+            Self::NetworkFeedback(..) => "NetworkFeedback",
+            Self::Input(..) => "Input",
+            Self::SetQuality(..) => "SetQuality",
+            Self::QualityApplied { .. } => "QualityApplied",
+            Self::SwitchMonitor(..) => "SwitchMonitor",
+            Self::RefreshMonitors => "RefreshMonitors",
+            Self::MonitorSwitched { .. } => "MonitorSwitched",
+            Self::ClipboardText(..) => "ClipboardText",
+            Self::FileOffer { .. } => "FileOffer",
+            Self::FileAccept { .. } => "FileAccept",
+            Self::FileChunk { .. } => "FileChunk",
+            Self::FileAck { .. } => "FileAck",
+            Self::FileComplete { .. } => "FileComplete",
+            Self::FileCancel { .. } => "FileCancel",
+            Self::Ping(..) => "Ping",
+            Self::Pong(..) => "Pong",
+            Self::Bye { .. } => "Bye",
+        })
+    }
+}
+
 /// Cross-OS modifier translation helper: maps Windows Ctrl <-> macOS Cmd when controlling across OSes.
 pub fn map_cross_os_vk(vk: u16, local_os: OsKind, remote_os: OsKind, enable_swap: bool) -> u16 {
     if !enable_swap || local_os == remote_os {
@@ -288,10 +341,10 @@ pub fn map_cross_os_vk(vk: u16, local_os: OsKind, remote_os: OsKind, enable_swap
     }
     match (local_os, remote_os) {
         (OsKind::MacOS, OsKind::Windows) | (OsKind::Windows, OsKind::MacOS) => match vk {
-            0x5B => 0xA2, // LWin/LCmd -> LCtrl
-            0x5C => 0xA3, // RWin/RCmd -> RCtrl
+            0x5B => 0xA2,        // LWin/LCmd -> LCtrl
+            0x5C => 0xA3,        // RWin/RCmd -> RCtrl
             0x11 | 0xA2 => 0x5B, // LCtrl -> LWin/LCmd
-            0xA3 => 0x5C, // RCtrl -> RWin/RCmd
+            0xA3 => 0x5C,        // RCtrl -> RWin/RCmd
             other => other,
         },
         _ => vk,
@@ -368,8 +421,15 @@ mod tests {
         assert_eq!(parsed_id, host.device_id());
         assert_eq!(parsed_code, code);
 
-        let incorrect = if code == "00000000" { "00000001" } else { "00000000" };
-        assert_eq!(mgr.verify_and_consume(incorrect), Err(InviteError::WrongCode));
+        let incorrect = if code == "00000000" {
+            "00000001"
+        } else {
+            "00000000"
+        };
+        assert_eq!(
+            mgr.verify_and_consume(incorrect),
+            Err(InviteError::WrongCode)
+        );
         assert_eq!(
             mgr.verify_and_consume(&code),
             Ok(AuthGrantKind::OneTimeCode { auto_accept: true })
@@ -386,19 +446,28 @@ mod tests {
             Ok(AuthGrantKind::PermanentCode { auto_accept: true })
         );
         // TemporaryOnly rejects custom permanent code
-        mgr.set_auth_policy(ConnectAuthMode::CodeOnly, CodeVerificationKind::TemporaryOnly);
+        mgr.set_auth_policy(
+            ConnectAuthMode::CodeOnly,
+            CodeVerificationKind::TemporaryOnly,
+        );
         assert_eq!(
             mgr.verify_and_consume("Secret123!"),
             Err(InviteError::NoActiveInvitation)
         );
         // CodeAndManualConfirm requires manual approval after verifying code
-        mgr.set_auth_policy(ConnectAuthMode::CodeAndManualConfirm, CodeVerificationKind::CustomOnly);
+        mgr.set_auth_policy(
+            ConnectAuthMode::CodeAndManualConfirm,
+            CodeVerificationKind::CustomOnly,
+        );
         assert_eq!(
             mgr.verify_and_consume("Secret123!"),
             Ok(AuthGrantKind::PermanentCode { auto_accept: false })
         );
         // ManualConfirmOnly accepts empty code for manual host confirmation
-        mgr.set_auth_policy(ConnectAuthMode::ManualConfirmOnly, CodeVerificationKind::Both);
+        mgr.set_auth_policy(
+            ConnectAuthMode::ManualConfirmOnly,
+            CodeVerificationKind::Both,
+        );
         assert_eq!(
             mgr.verify_and_consume(""),
             Ok(AuthGrantKind::ManualConfirmOnly)
@@ -429,9 +498,18 @@ mod tests {
         assert!(is_host);
         assert_eq!(body, b"encrypted-datagram");
 
-        assert_eq!(map_cross_os_vk(0x5B, OsKind::MacOS, OsKind::Windows, true), 0xA2);
-        assert_eq!(map_cross_os_vk(0xA2, OsKind::Windows, OsKind::MacOS, true), 0x5B);
-        assert_eq!(map_cross_os_vk(0x5B, OsKind::Windows, OsKind::Windows, true), 0x5B);
+        assert_eq!(
+            map_cross_os_vk(0x5B, OsKind::MacOS, OsKind::Windows, true),
+            0xA2
+        );
+        assert_eq!(
+            map_cross_os_vk(0xA2, OsKind::Windows, OsKind::MacOS, true),
+            0x5B
+        );
+        assert_eq!(
+            map_cross_os_vk(0x5B, OsKind::Windows, OsKind::Windows, true),
+            0x5B
+        );
     }
 
     #[test]
@@ -440,11 +518,15 @@ mod tests {
         let mut mgr = InviteManager::new();
         let peer = DeviceIdentity::generate().device_id();
         let other = DeviceIdentity::generate().device_id();
-        let tok1 = mgr.issue_reconnect_token(peer, ReconnectGrant {
-            allow_control: true,
-            allow_audio: true,
-            monitor_index: 0,
-        });
+        let tok1 = mgr.issue_reconnect_token(
+            peer,
+            ReconnectGrant {
+                allow_control: true,
+                allow_audio: true,
+                monitor_index: 0,
+                restricted_display: None,
+            },
+        );
         assert!(mgr.verify_reconnect_token(peer, &tok1).is_some());
         assert!(mgr.verify_reconnect_token(other, &tok1).is_none());
 
@@ -458,23 +540,34 @@ mod tests {
         assert!(mgr.verify_reconnect_token(peer, &tok1).is_none());
 
         // Disabling remote assist revokes active reconnect token
-        let tok2 = mgr.issue_reconnect_token(peer, ReconnectGrant {
-            allow_control: false,
-            allow_audio: false,
-            monitor_index: 0,
-        });
+        let tok2 = mgr.issue_reconnect_token(
+            peer,
+            ReconnectGrant {
+                allow_control: false,
+                allow_audio: false,
+                monitor_index: 0,
+                restricted_display: None,
+            },
+        );
         mgr.set_allow_remote_assist(false);
         assert!(mgr.verify_reconnect_token(peer, &tok2).is_none());
         mgr.set_allow_remote_assist(true);
         assert!(mgr.verify_reconnect_token(peer, &tok2).is_none());
 
         // Switching to ManualConfirmOnly revokes active reconnect token
-        let tok3 = mgr.issue_reconnect_token(peer, ReconnectGrant {
-            allow_control: true,
-            allow_audio: false,
-            monitor_index: 0,
-        });
-        mgr.set_auth_policy(ConnectAuthMode::ManualConfirmOnly, CodeVerificationKind::Both);
+        let tok3 = mgr.issue_reconnect_token(
+            peer,
+            ReconnectGrant {
+                allow_control: true,
+                allow_audio: false,
+                monitor_index: 0,
+                restricted_display: None,
+            },
+        );
+        mgr.set_auth_policy(
+            ConnectAuthMode::ManualConfirmOnly,
+            CodeVerificationKind::Both,
+        );
         assert!(mgr.verify_reconnect_token(peer, &tok3).is_none());
     }
 }

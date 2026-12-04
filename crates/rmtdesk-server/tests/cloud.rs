@@ -526,6 +526,133 @@ async fn slow_handshakes_are_bounded_and_do_not_block_registered_devices() {
     .expect("a stalled handshake delayed the cloud service");
 }
 
+#[tokio::test]
+async fn active_relays_hold_quota_and_disconnect_releases_it() {
+    const LIMIT: u64 = 8;
+    const PAIR_INTERVAL: Duration = Duration::from_millis(220);
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let viewer = DeviceIdentity::generate();
+        let host = DeviceIdentity::generate();
+        let (mut server, connector) = fixture(json!([
+            policy_entry(&viewer, "team-a", true, false),
+            policy_entry(&host, "team-a", false, true),
+        ]))
+        .await;
+        let addr = server.tcp_addr;
+        let (mut viewer_signal, _) = register(&connector, addr, &viewer, &viewer, false).await;
+        let (mut host_signal, _) = register(&connector, addr, &host, &host, false).await;
+        let mut relays = Vec::new();
+        for id in 1..=LIMIT {
+            relays.push(
+                open_relay(
+                    &connector,
+                    addr,
+                    id,
+                    &mut viewer_signal,
+                    &mut host_signal,
+                    host.device_id(),
+                )
+                .await,
+            );
+            tokio::time::sleep(PAIR_INTERVAL).await;
+        }
+        assert!(matches!(
+            pair(&mut viewer_signal, LIMIT + 1, host.device_id()).await,
+            ServerToClient::PairError { code: SignalingErrorCode::InvalidTarget, message, .. }
+                if message == "共用服务繁忙，请稍后重试"
+        ));
+
+        let (mut viewer_relay, mut host_relay) = relays.pop().unwrap();
+        let (viewer_closed, host_closed) =
+            tokio::join!(viewer_relay.shutdown(), host_relay.shutdown());
+        viewer_closed.unwrap();
+        host_closed.unwrap();
+        drop((viewer_relay, host_relay));
+        tokio::time::sleep(PAIR_INTERVAL).await;
+        let new_relay = open_relay(
+            &connector,
+            addr,
+            LIMIT,
+            &mut viewer_signal,
+            &mut host_signal,
+            host.device_id(),
+        )
+        .await;
+        drop((new_relay, relays));
+        server.shutdown();
+        server.wait().await.unwrap();
+    })
+    .await
+    .expect("cloud relay quota test stalled");
+}
+
+#[tokio::test]
+async fn renewed_registration_releases_pending_pair_but_keeps_active_relay() {
+    const PAIR_INTERVAL: Duration = Duration::from_millis(220);
+    tokio::time::timeout(Duration::from_secs(7), async {
+        let viewer = DeviceIdentity::generate();
+        let host = DeviceIdentity::generate();
+        let (mut server, connector) = fixture(json!([
+            policy_entry(&viewer, "team-a", true, false),
+            policy_entry(&host, "team-a", false, true),
+        ]))
+        .await;
+        let addr = server.tcp_addr;
+        let (mut viewer_signal, _) = register(&connector, addr, &viewer, &viewer, false).await;
+        let (mut old_host, _) = register(&connector, addr, &host, &host, false).await;
+        let (mut viewer_relay, mut host_relay) = open_relay(
+            &connector,
+            addr,
+            1,
+            &mut viewer_signal,
+            &mut old_host,
+            host.device_id(),
+        )
+        .await;
+
+        tokio::time::sleep(PAIR_INTERVAL).await;
+        let ServerToClient::CloudPairReady { ticket, .. } =
+            pair(&mut viewer_signal, 2, host.device_id()).await
+        else {
+            panic!("second pair should be authorized");
+        };
+        let _: ServerToClient = read_signal_msg(&mut old_host).await.unwrap();
+        let (mut new_host, renewed) = register(&connector, addr, &host, &host, false).await;
+        assert!(matches!(renewed, ServerToClient::CloudRegistered));
+
+        let mut stale_relay = connect(&connector, addr).await;
+        bind(&mut stale_relay, 2, ticket).await;
+        assert!(matches!(
+            read_signal_msg::<_, ServerToClient>(&mut stale_relay)
+                .await
+                .unwrap(),
+            ServerToClient::PairError {
+                code: SignalingErrorCode::Unauthorized,
+                ..
+            }
+        ));
+        viewer_relay.write_all(b"a").await.unwrap();
+        viewer_relay.flush().await.unwrap();
+        assert_eq!(&read_byte(&mut host_relay).await, b"a");
+
+        tokio::time::sleep(PAIR_INTERVAL).await;
+        let new_relay = open_relay(
+            &connector,
+            addr,
+            2,
+            &mut viewer_signal,
+            &mut new_host,
+            host.device_id(),
+        )
+        .await;
+        drop((new_relay, viewer_relay, host_relay));
+        server.shutdown();
+        server.wait().await.unwrap();
+    })
+    .await
+    .expect("renewing the signaling registration stalled");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_relays_deliver_bulk_data_in_both_directions() {
     const SESSIONS: u64 = 8;

@@ -142,6 +142,7 @@ async fn cloud_desktop_rejects_wrong_pin_then_recovers_video_and_input_after_res
                                 file_receive_dir: receive,
                                 auto_clipboard: false,
                                 allow_file_transfer: false,
+                                live_file_permission: None,
                                 auto_accept: true,
                                 auto_accept_allow_control: true,
                                 auto_accept_allow_audio: false,

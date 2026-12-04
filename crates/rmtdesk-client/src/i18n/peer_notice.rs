@@ -85,6 +85,12 @@ fn exact_notice(message: &str) -> Option<&'static str> {
             "The reconnect session expired. Enter the connection code again."
         }
         "本机已取消共享" => "Screen sharing cancelled",
+        "本机授权已变更，请重新发起连接" => "Access permissions changed. Start a new connection.",
+        "获准共享的屏幕已不可用" => "The approved display is no longer available.",
+        "被控端已关闭远程协助" => "The remote device turned off remote assistance",
+        "远端已保存文件" => "The remote device saved the file",
+        "被控端无法接收文件" => "The remote device could not receive the file",
+        "被控端无法保存或校验文件" => "The remote device could not save or verify the file",
         "应用已退出" => "The app has closed",
         "已停止本机共享" => "Screen sharing stopped",
         "长时间未收到远端响应" => "The remote device stopped responding",

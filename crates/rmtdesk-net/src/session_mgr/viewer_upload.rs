@@ -127,6 +127,9 @@ impl UploadCoordinator {
         transfer_tx: &watch::Sender<Option<FileTransferProgress>>,
     ) {
         if let Some(up) = self.active.take_if(|u| u.transfer_id == transfer_id) {
+            if !ok {
+                up.task.abort();
+            }
             let secs = up.started_at.elapsed().as_secs_f32().max(0.05);
             let speed_mbps = (up.total_size as f32 / (1024.0 * 1024.0)) / secs;
             let _ = transfer_tx.send(Some(FileTransferProgress {
@@ -137,7 +140,11 @@ impl UploadCoordinator {
                 total_bytes: up.total_size,
                 speed_mbps,
                 status: if ok {
-                    TransferStatus::Completed(format!("{message} -> {saved_path}"))
+                    TransferStatus::Completed(if saved_path.is_empty() {
+                        message
+                    } else {
+                        format!("{message} -> {saved_path}")
+                    })
                 } else {
                     TransferStatus::Failed(message)
                 },

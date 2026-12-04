@@ -151,6 +151,7 @@ pub fn run_real_machine_benchmark() {
                             file_receive_dir: tokio::sync::watch::channel(d).1,
                             auto_clipboard: false,
                             allow_file_transfer: true,
+                            live_file_permission: None,
                             auto_accept: true,
                             auto_accept_allow_control: true,
                             auto_accept_allow_audio: true,

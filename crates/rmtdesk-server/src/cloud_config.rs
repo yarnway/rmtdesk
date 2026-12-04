@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rmtdesk_proto::identity::DeviceId;
+use rmtdesk_proto::identity::{validate_device_public_key, DeviceId};
 use rmtdesk_proto::signaling::CLOUD_ALPN;
 use serde::Deserialize;
 use tokio_rustls::rustls;
@@ -109,6 +109,8 @@ fn validate_entries(entries: Vec<RawDevice>) -> io::Result<HashMap<DeviceId, Dev
         for (i, byte) in key.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&entry.public_key[i * 2..i * 2 + 2], 16).map_err(invalid)?;
         }
+        validate_device_public_key(&key)
+            .map_err(|error| invalid(format!("Allowlist entry {index}: {error}")))?;
         let id = DeviceId::from_public_key(&key);
         if devices.contains_key(&id) {
             return Err(invalid(format!(
@@ -161,5 +163,20 @@ mod tests {
         assert!(validate_entries(vec![entry()])
             .unwrap()
             .contains_key(&id.device_id()));
+    }
+
+    #[test]
+    fn allowlist_rejects_keys_that_cannot_authenticate_devices() {
+        let weak_key = format!("01{}", "00".repeat(31));
+        let error = validate_entries(vec![RawDevice {
+            public_key: weak_key,
+            group: "lab".into(),
+            can_connect: true,
+            can_share: false,
+        }])
+        .err()
+        .expect("the identity point must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("invalid public key"));
     }
 }

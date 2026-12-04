@@ -356,6 +356,9 @@ impl RmtDeskApp {
                 &mut self.config.allow_remote_assist,
             ) {
                 self.sync_security_policy_to_invites();
+                if !self.config.allow_remote_assist {
+                    self.stop_host_now(text!(Language::Chinese, RemoteSupportDisabled));
+                }
                 dirty = true;
             }
 

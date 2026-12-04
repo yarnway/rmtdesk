@@ -72,8 +72,12 @@ impl DesktopCapturer {
             )
         };
         FfiError::from_code(rc)?;
+        let row_bytes = (width as usize)
+            .checked_mul(4)
+            .ok_or(FfiError::Platform(-5))?;
         let len = (stride as usize)
             .checked_mul(height as usize)
+            .filter(|&len| len <= isize::MAX as usize && (stride as usize) >= row_bytes)
             .ok_or(FfiError::Platform(-5))?;
         let bgra = if len == 0 {
             &[]

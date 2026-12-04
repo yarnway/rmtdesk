@@ -9,7 +9,9 @@ use tracing::{debug, info};
 use rmtdesk_ffi::input::InputInjector;
 use rmtdesk_proto::identity::{DeviceId, DeviceIdentity};
 use rmtdesk_proto::invite::{InviteManager, ReconnectGrant};
-use rmtdesk_proto::session::{InputEvent, MonitorInfo, QualityPreset, SessionMsg, ALL_MONITORS_INDEX};
+use rmtdesk_proto::session::{
+    InputEvent, MonitorInfo, QualityPreset, SessionMsg, ALL_MONITORS_INDEX,
+};
 use rmtdesk_proto::signaling::{ActiveTransportKind, OsKind};
 
 use crate::abr::AbrController;
@@ -18,7 +20,6 @@ use crate::file_transfer::{
 };
 use crate::heartbeat::HOST_IDLE_TIMEOUT;
 use crate::signaling_client::IncomingPairInfo;
-use crate::transport::TransportSender;
 use crate::NetError;
 
 use super::clipboard::ClipboardSync;
@@ -88,6 +89,7 @@ pub struct HostSessionConfig {
     pub auto_clipboard: bool,
     /// When false, rejects incoming FileOffer requests from the controlling peer.
     pub allow_file_transfer: bool,
+    pub live_file_permission: Option<watch::Receiver<bool>>,
     /// When true, skips interactive consent dialog (used for unattended password or automated tests)
     pub auto_accept: bool,
     pub auto_accept_allow_control: bool,
@@ -104,6 +106,7 @@ impl Default for HostSessionConfig {
             file_receive_dir: watch::channel(default_receive_dir()).1,
             auto_clipboard: true,
             allow_file_transfer: true,
+            live_file_permission: None,
             auto_accept: false,
             auto_accept_allow_control: true,
             auto_accept_allow_audio: true,
@@ -112,19 +115,41 @@ impl Default for HostSessionConfig {
     }
 }
 
+fn file_transfer_denial(enabled: bool, allow_control: bool) -> Option<&'static str> {
+    if !enabled {
+        Some("被控端已关闭文件互传权限")
+    } else if !allow_control {
+        Some("当前为仅观看模式，不允许文件传输")
+    } else {
+        None
+    }
+}
+
+fn visible_monitors(monitors: &[MonitorInfo], restricted_to: Option<u32>) -> Vec<MonitorInfo> {
+    monitors
+        .iter()
+        .filter(|m| restricted_to.is_none_or(|index| m.index == index))
+        .cloned()
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn apply_monitor_switch(
+fn apply_monitor_switch(
     capture_source: CaptureSource,
     target_idx: u32,
+    restricted_to: Option<u32>,
     monitors: &mut Vec<MonitorInfo>,
     active_monitor: &mut u32,
     input_injector: &mut InputGuard,
     cap_cmd_tx: &std::sync::mpsc::Sender<CaptureThreadCmd>,
     stats: &mut HostSessionStats,
     event_tx: &mpsc::Sender<HostEvent>,
-    sender: &TransportSender,
-) {
-    *monitors = enumerate_source_monitors(capture_source);
+) -> Option<SessionMsg> {
+    let current = enumerate_source_monitors(capture_source);
+    if target_idx != ALL_MONITORS_INDEX && !current.iter().any(|m| m.index == target_idx) {
+        return None;
+    }
+    *monitors = current;
     let target = normalize_monitor_index(target_idx, monitors);
     *active_monitor = target;
     let rect = resolve_monitor_rect(capture_source, monitors, target);
@@ -133,12 +158,10 @@ async fn apply_monitor_switch(
     stats.active_monitor = target;
     stats.monitors = monitors.clone();
     let _ = event_tx.try_send(HostEvent::StatsUpdated(stats.clone()));
-    let _ = sender
-        .send_control(&SessionMsg::MonitorSwitched {
-            monitor_index: target,
-            monitors: monitors.clone(),
-        })
-        .await;
+    Some(SessionMsg::MonitorSwitched {
+        monitor_index: target,
+        monitors: visible_monitors(monitors, restricted_to),
+    })
 }
 
 pub async fn run_host_session(
@@ -157,10 +180,14 @@ pub async fn run_host_session(
         reconnect_grant,
         requested_quality,
         mut monitors,
+        authorization_revision,
     } = host_handshake_and_auth(&identity, &invites, &pair, config.capture_source, &event_tx)
         .await?;
 
     // 3. Host Consent (skip on seamless reconnect, unattended password, or auto_accept)
+    let reconnect_scope = reconnect_grant
+        .as_ref()
+        .map(|grant| grant.restricted_display);
     let decision = if let Some(rg) = reconnect_grant {
         HostConsentDecision {
             approved: true,
@@ -227,22 +254,30 @@ pub async fn run_host_session(
         return Ok(());
     }
 
-    let mut active_monitor = normalize_monitor_index(decision.monitor_index, &monitors);
+    let mut restricted_display = reconnect_scope.unwrap_or(
+        (decision.monitor_index != ALL_MONITORS_INDEX).then_some(decision.monitor_index),
+    );
+    if let Some(index) = restricted_display {
+        if !monitors.iter().any(|monitor| monitor.index == index) {
+            let reason = "获准共享的屏幕已不可用";
+            let _ = sender
+                .send_control(&SessionMsg::AuthRejected {
+                    reason: reason.into(),
+                })
+                .await;
+            let _ = event_tx.send(HostEvent::Ended(reason.into())).await;
+            return Ok(());
+        }
+    }
+    let mut active_monitor = normalize_monitor_index(
+        restricted_display.unwrap_or(decision.monitor_index),
+        &monitors,
+    );
     let mut allow_control = decision.allow_control;
     let audio_available = !matches!(config.audio_source, AudioSource::Disabled);
     let mut allow_audio = decision.allow_audio && audio_available;
     let mut audio_requested = None;
     let audio_streaming = Arc::new(AtomicBool::new(false));
-
-    // Issue ephemeral reconnect token for mid-session seamless failover!
-    let reconnect_token = {
-        let mut inv = invites.lock().await;
-        inv.issue_reconnect_token(pair.from_device_id, ReconnectGrant {
-            allow_control,
-            allow_audio,
-            monitor_index: active_monitor,
-        })
-    };
 
     let mut input_injector = InputGuard(if config.inject_os_input {
         let mut inj = InputInjector::new()?;
@@ -264,12 +299,39 @@ pub async fn run_host_session(
         )
         .await?;
 
+    let reconnect_token = {
+        let mut inv = invites.lock().await;
+        (authorization_revision == inv.authorization_revision()).then(|| {
+            inv.issue_reconnect_token(
+                pair.from_device_id,
+                ReconnectGrant {
+                    allow_control,
+                    allow_audio,
+                    monitor_index: active_monitor,
+                    restricted_display,
+                },
+            )
+        })
+    };
+    let Some(reconnect_token) = reconnect_token else {
+        let reason = "本机授权已变更，请重新发起连接";
+        let _ = sender
+            .send_control(&SessionMsg::AuthRejected {
+                reason: reason.into(),
+            })
+            .await;
+        drop(input_injector);
+        workers.shutdown().await;
+        let _ = event_tx.send(HostEvent::Ended(reason.into())).await;
+        return Ok(());
+    };
+
     if let Err(e) = sender
         .send_control(&SessionMsg::SessionStarted {
             allow_control,
             allow_audio,
             monitor_index: active_monitor,
-            monitors: monitors.clone(),
+            monitors: visible_monitors(&monitors, restricted_display),
             quality: requested_quality,
             host_os: OsKind::current(),
             encoder_hardware,
@@ -278,6 +340,10 @@ pub async fn run_host_session(
         })
         .await
     {
+        invites
+            .lock()
+            .await
+            .clear_reconnect_token_if(&reconnect_token);
         drop(input_injector);
         workers.shutdown().await;
         return Err(e);
@@ -299,9 +365,15 @@ pub async fn run_host_session(
         active_monitor,
         monitors: monitors.clone(),
     };
-    let _ = event_tx.send(HostEvent::SharingStarted(stats.clone())).await;
+    let _ = event_tx
+        .send(HostEvent::SharingStarted(stats.clone()))
+        .await;
 
     let file_rx_mgr = AsyncIncomingTransfers::default();
+    let mut observes_file_permission = config.live_file_permission.is_some();
+    let mut file_permission = config
+        .live_file_permission
+        .unwrap_or_else(|| watch::channel(config.allow_file_transfer).1);
     let mut clipboard = ClipboardSync::new();
 
     let mut frames_in_window = 0u32;
@@ -319,6 +391,8 @@ pub async fn run_host_session(
     tokio::pin!(idle);
 
     loop {
+        let mut grant_changed = false;
+        let mut permission_update = None;
         tokio::select! {
             _ = &mut idle => {
                 end_reason = "长时间未收到远端响应".into();
@@ -365,35 +439,51 @@ pub async fn run_host_session(
                 bytes_in_window = 0;
                 let _ = event_tx.try_send(HostEvent::StatsUpdated(stats.clone()));
             }
+            changed = file_permission.changed(), if observes_file_permission => {
+                observes_file_permission = changed.is_ok();
+                if observes_file_permission {
+                    file_rx_mgr.cancel_all().await;
+                }
+            }
             cmd = ctrl_rx.recv() => {
                 match cmd {
                     Some(HostControlCmd::SetAllowControl(en)) => {
+                        grant_changed = allow_control != en;
                         allow_control = en;
                         input_injector.set_enabled(en);
+                        if !en {
+                            file_rx_mgr.cancel_all().await;
+                        }
                     }
                     Some(HostControlCmd::SetAllowAudio(en)) => {
-                        allow_audio = en && audio_available;
+                        let next = en && audio_available;
+                        grant_changed = allow_audio != next;
+                        allow_audio = next;
                         audio_streaming.store(allow_audio && audio_requested == Some(true), Ordering::Relaxed);
                         if !allow_audio {
                             while audio_rx.try_recv().is_ok() {}
                         }
-                        let _ = sender.send_control(&SessionMsg::SetAudioEnabled(allow_audio)).await;
+                        permission_update = Some(SessionMsg::SetAudioEnabled(allow_audio));
                         stats.allow_audio = allow_audio;
                         let _ = event_tx.try_send(HostEvent::StatsUpdated(stats.clone()));
                     }
                     Some(HostControlCmd::SwitchMonitor(idx)) => {
-                        apply_monitor_switch(
+                        let new_scope = (idx != ALL_MONITORS_INDEX).then_some(idx);
+                        permission_update = apply_monitor_switch(
                             config.capture_source,
                             idx,
+                            new_scope,
                             &mut monitors,
                             &mut active_monitor,
                             &mut input_injector,
                             &workers.cap_cmd_tx,
                             &mut stats,
                             &event_tx,
-                            &sender,
-                        )
-                        .await;
+                        );
+                        if permission_update.is_some() {
+                            restricted_display = new_scope;
+                            grant_changed = true;
+                        }
                     }
                     Some(HostControlCmd::Stop(reason)) => {
                         explicit_end = true;
@@ -455,33 +545,33 @@ pub async fn run_host_session(
                         });
                         let _ = sender.send_control(&SessionMsg::QualityApplied { quality: q, ok: true }).await;
                     }
-                    Ok(SessionMsg::SwitchMonitor(idx)) => {
-                        apply_monitor_switch(
+                    Ok(SessionMsg::SwitchMonitor(idx)) if restricted_display.is_none() => {
+                        permission_update = apply_monitor_switch(
                             config.capture_source,
                             idx,
+                            None,
                             &mut monitors,
                             &mut active_monitor,
                             &mut input_injector,
                             &workers.cap_cmd_tx,
                             &mut stats,
                             &event_tx,
-                            &sender,
-                        )
-                        .await;
+                        );
+                        grant_changed = permission_update.is_some();
                     }
-                    Ok(SessionMsg::RefreshMonitors) => {
-                        apply_monitor_switch(
+                    Ok(SessionMsg::RefreshMonitors) if restricted_display.is_none() => {
+                        permission_update = apply_monitor_switch(
                             config.capture_source,
                             active_monitor,
+                            None,
                             &mut monitors,
                             &mut active_monitor,
                             &mut input_injector,
                             &workers.cap_cmd_tx,
                             &mut stats,
                             &event_tx,
-                            &sender,
-                        )
-                        .await;
+                        );
+                        grant_changed = permission_update.is_some();
                     }
                     Ok(SessionMsg::ClipboardText(text)) => {
                         if allow_control && config.inject_os_input {
@@ -489,17 +579,16 @@ pub async fn run_host_session(
                         }
                     }
                     Ok(SessionMsg::FileOffer { transfer_id, file_name, total_size, sha256 }) => {
-                        if !config.allow_file_transfer {
+                        if file_permission.has_changed().unwrap_or(false) {
+                            file_permission.borrow_and_update();
+                            file_rx_mgr.cancel_all().await;
+                        }
+                        let denied = file_transfer_denial(*file_permission.borrow(), allow_control);
+                        if let Some(reason) = denied {
                             let _ = sender.send_control(&SessionMsg::FileAccept {
                                 transfer_id,
                                 accepted: false,
-                                reason: "被控端已关闭文件互传权限".into(),
-                            }).await;
-                        } else if !allow_control {
-                            let _ = sender.send_control(&SessionMsg::FileAccept {
-                                transfer_id,
-                                accepted: false,
-                                reason: "当前为仅观看模式，不允许文件传输".into(),
+                                reason: reason.into(),
                             }).await;
                         } else {
                             let receive_dir = config.file_receive_dir.borrow().clone();
@@ -512,16 +601,29 @@ pub async fn run_host_session(
                                     }).await;
                                 }
                                 Err(reason) => {
+                                    debug!(%reason, "cannot accept incoming file");
                                     let _ = sender.send_control(&SessionMsg::FileAccept {
                                         transfer_id,
                                         accepted: false,
-                                        reason,
+                                        reason: "被控端无法接收文件".into(),
                                     }).await;
                                 }
                             }
                         }
                     }
                     Ok(SessionMsg::FileChunk { transfer_id, offset, data }) => {
+                        if file_permission.has_changed().unwrap_or(false) {
+                            file_permission.borrow_and_update();
+                            file_rx_mgr.cancel_all().await;
+                        }
+                        let denied = file_transfer_denial(*file_permission.borrow(), allow_control);
+                        if let Some(reason) = denied {
+                            file_rx_mgr.on_cancel(transfer_id).await;
+                            let _ = sender.send_control(&SessionMsg::FileComplete {
+                                transfer_id, ok: false, saved_path: String::new(), message: reason.into(),
+                            }).await;
+                            continue;
+                        }
                         match file_rx_mgr.on_chunk(transfer_id, offset, data).await {
                             Ok(ChunkApplyOutcome {
                                 received_bytes,
@@ -543,8 +645,8 @@ pub async fn run_host_session(
                                 let _ = sender.send_control(&SessionMsg::FileComplete {
                                     transfer_id,
                                     ok,
-                                    saved_path: saved_path.clone(),
-                                    message: message.clone(),
+                                    saved_path: String::new(),
+                                    message: if ok { "远端已保存文件" } else { "被控端无法保存或校验文件" }.into(),
                                 }).await;
                                 if ok {
                                     let _ = event_tx.try_send(HostEvent::FileReceived {
@@ -554,12 +656,13 @@ pub async fn run_host_session(
                                 }
                             }
                             Err(err_msg) => {
+                                debug!(%err_msg, "cannot receive file chunk");
                                 file_rx_mgr.on_cancel(transfer_id).await;
                                 let _ = sender.send_control(&SessionMsg::FileComplete {
                                     transfer_id,
                                     ok: false,
                                     saved_path: String::new(),
-                                    message: err_msg,
+                                    message: "被控端无法接收文件".into(),
                                 }).await;
                             }
                         }
@@ -587,11 +690,28 @@ pub async fn run_host_session(
                 }
             }
         }
+        if grant_changed {
+            invites.lock().await.extend_reconnect_window_if(
+                &reconnect_token,
+                ReconnectGrant {
+                    allow_control,
+                    allow_audio,
+                    monitor_index: active_monitor,
+                    restricted_display,
+                },
+            );
+        }
+        if let Some(message) = permission_update {
+            let _ = sender.send_control(&message).await;
+        }
     }
 
     drop(input_injector);
     if explicit_end {
-        invites.lock().await.clear_reconnect_token_if(&reconnect_token);
+        invites
+            .lock()
+            .await
+            .clear_reconnect_token_if(&reconnect_token);
     } else {
         invites.lock().await.extend_reconnect_window_if(
             &reconnect_token,
@@ -599,6 +719,7 @@ pub async fn run_host_session(
                 allow_control,
                 allow_audio,
                 monitor_index: active_monitor,
+                restricted_display,
             },
         );
     }

@@ -1,12 +1,12 @@
-# RMTDesk 跨平台高性能远程桌面架构设计方案（参考网易 UU 远程）
+# RMTDesk 跨平台高性能远程桌面架构设计方案
 
 > 目标：打造支持 **Windows / macOS**（可扩展至 Linux）的高性能、高稳定性、高易用性原生远程桌面工具，兼顾**「设备 ID + 动态验证码」零门槛远程协助**与**「常用设备 / 无人值守」高频个人远控**体验。
 
 ---
 
-## 一、对标网易 UU 远程的核心设计目标
+## 一、核心设计目标
 
-网易 UU 远程在体验上的核心优势可拆解为四大工程支柱，本架构围绕这四点进行系统级优化：
+RMTDesk 的设计关注画面质量、弱网表现、连接稳定性和操作体验。
 
 | 维度 | 核心体验指标 | 架构级落地手段 |
 | --- | --- | --- |
@@ -24,7 +24,7 @@
 | 架构层次 | 最优语言 | 核心原因与职责 | 跨平台复用度 |
 | --- | --- | --- | --- |
 | **网络传输、信令、加密、会话状态机、ABR 拥塞控制** | **Rust** | 零 GC 抖动（避免远控周期性卡顿）、内存安全（抵御畸形网络/码流包攻击）、`tokio` 异步高并发性能极佳，一套代码同时编译 Windows / macOS / Linux | **100% 复用** |
-| **信令 + NAT 反射 + 零知识中继服务端** | **Rust** | 单二进制无运行时依赖，极低内存占用，支持单机万级并发转发与 UDP/TCP 双模中继，客户端也可一键内嵌用于局域网免部署 | **100% 复用** |
+| **信令、NAT 反射和中继服务端** | **Rust** | 局域网模式支持 UDP/TCP，公网模式统一使用 TLS TCP。服务端对连接、待配对和活跃中继分别限定容量 | **100% 复用** |
 | **Windows 硬件抽象层（`hal/windows`）** | **C11**（可扩展 C++/WinRT） | 零开销直调 Win32/COM API：`DXGI Desktop Duplication`、`Media Foundation` H.264/HEVC、`SendInput` 多屏虚拟桌面与相对鼠标、DPAPI 密钥保护、剪贴板、PerMonitorV2 DPI | Windows 专属 |
 | **macOS 硬件抽象层（`hal/macos`）** | **Objective-C**（导出同一套 C ABI） | 原生调用 Apple 框架：`ScreenCaptureKit` 屏幕采集、`VideoToolbox` 硬件编解码、`CGEventPost` 键鼠注入（含 Win↔Mac 键位映射）、Keychain 密钥存储、`NSPasteboard` | macOS 专属 |
 | **原生桌面客户端 UI 与硬件渲染** | **Rust (`eframe`/`egui` + GPU 加速)** | 彻底告别 `.NET` / `WebView2` / `Electron`（体积小、启动 < 300ms、内存低），一套代码原生跑在 Windows 与 macOS，直接渲染实时解码帧与悬浮控制栏 | **100% 复用** |
@@ -40,7 +40,7 @@
 ```mermaid
 flowchart TB
     subgraph Client["跨平台原生客户端 (rmtdesk-client · Rust)"]
-        UI["UU 风格原生 GUI\n(设备ID+验证码 / 最近设备 / 悬浮胶囊 / HUD)"]
+        UI["原生桌面界面\n(设备ID+验证码 / 最近设备 / 悬浮胶囊 / HUD)"]
         Session["会话编排与状态机\n(鉴权 / 授权确认 / 多屏管理 / 剪贴板)"]
         ABR["弱网自适应引擎 (ABR)\n(RTT/丢包/抖动反馈 -> 动态调码率)"]
         Crypto["零信任端到端加密\n(Ed25519 身份证明 + X25519 + ChaCha20-Poly1305)"]
@@ -77,6 +77,13 @@ flowchart TB
 ---
 
 ## 四、核心关键子系统设计
+
+### 公网连接的服务端职责
+
+- `cloud.rs` 管理 TLS 监听、设备注册挑战、信令收发和关闭流程。
+- `cloud/admission.rs` 管理来源 IP 的连接额度和未认证连接额度，由连接生命周期释放。
+- `cloud/registry.rs` 管理设备身份、分组、角色和一次性中继票据。待配对与活跃中继共同占用设备额度。设备重新登记后，旧登记的待配对票据立即失效。
+- `cloud/relay.rs` 管理两端会合及密文转发。撤销授权或关闭服务会中止中继，端到端验证码验证和操作权限仍由被控端处理。
 
 ### 1. 零信任安全与「设备 ID + 验证码」配对流程
 
@@ -129,7 +136,7 @@ stateDiagram-v2
   - 接收端每 500ms 回报 `{ rtt_ms, loss_permille, recv_fps, decode_ms }`。
   - 发送端实时调整编码目标码率（调用 C 层 `rmtdesk_h264_encoder_set_bitrate` 原地生效，不重建编码器、不黑屏），弱网快速降码保流畅，恢复后平滑提码保清晰。
 
-### 3. UU 远程风格客户端交互设计
+### 3. 客户端交互设计
 
 - **三标签侧边导航**：
   1. **远程控制**：左侧输入对方「设备 ID + 8 位验证码」（支持粘贴完整邀请 `RMTDesk <ID> <Code>` 自动拆分填入）并选择画质与传输偏好；右侧展示本机「设备 ID + 一次性 8 位验证码（5 分钟倒计时条）+ 复制邀请 / 刷新 / 撤销」，并支持可选「无人值守固定密码」开关。
@@ -160,7 +167,7 @@ rmtdesk/
 │   ├── rmtdesk-ffi/                # 条件编译 hal/windows 或 hal/macos，提供零不安全泄露的 Safe Rust 接口
 │   ├── rmtdesk-server/             # Rust 轻量信令 + UDP NAT 反射 + UDP 零知识中继 + TCP 保底中继服务
 │   ├── rmtdesk-net/                # 三层建链(P2P->UDP中继->TCP中继)、ARQ控制面、XOR FEC视频面、GCC ABR、音频/文件/剪贴板、无感重连
-│   └── rmtdesk-client/             # UU 远程风格原生桌面客户端 (egui + GPU 硬件渲染 + 悬浮胶囊 + 多屏/音频/拖拽传文件/快捷键)
+│   └── rmtdesk-client/             # 原生桌面客户端 (egui + GPU 硬件渲染 + 悬浮胶囊 + 多屏/音频/拖拽传文件/快捷键)
 ├── installer/
 │   └── RMTDesk.wxs                 # Windows x64 Per-User 零外部依赖 WiX 3.14 MSI 安装包定义
 └── scripts/

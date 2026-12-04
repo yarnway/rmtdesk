@@ -77,7 +77,6 @@ enum NavTab {
 struct HostRuntimePrefs {
     auto_clipboard: bool,
     share_audio_default: bool,
-    allow_file_transfer: bool,
 }
 
 struct PendingConsentUi {
@@ -127,6 +126,7 @@ pub struct RmtDeskApp {
     viewer_active_flag: Arc<AtomicBool>,
     host_prefs: Arc<StdMutex<HostRuntimePrefs>>,
     file_receive_dir_tx: watch::Sender<PathBuf>,
+    file_permission_tx: watch::Sender<bool>,
     host_dispatch_task: Option<tokio::task::JoinHandle<()>>,
     pending_consent: Option<PendingConsentUi>,
     active_host_stats: Option<HostSessionStats>,
@@ -221,13 +221,13 @@ impl RmtDeskApp {
         let host_prefs = Arc::new(StdMutex::new(HostRuntimePrefs {
             auto_clipboard: config.auto_clipboard,
             share_audio_default: config.share_audio_default,
-            allow_file_transfer: config.allow_file_transfer,
         }));
         let initial_receive_dir = config
             .file_receive_dir
             .clone()
             .unwrap_or_else(default_receive_dir);
         let (file_receive_dir_tx, file_receive_dir_rx) = watch::channel(initial_receive_dir);
+        let (file_permission_tx, file_permission_rx) = watch::channel(config.allow_file_transfer);
         let (host_ui_ev_tx, host_ui_ev_rx) = std::sync::mpsc::channel();
         let host_dispatch_task = spawn_host_background_dispatcher(
             &rt,
@@ -240,6 +240,7 @@ impl RmtDeskApp {
                 viewer_active_flag: Arc::clone(&viewer_active_flag),
                 host_prefs: Arc::clone(&host_prefs),
                 file_receive_dir_rx,
+                file_permission_rx,
                 ctx: cc.egui_ctx.clone(),
                 ui_events: host_ui_ev_tx.clone(),
             },
@@ -305,6 +306,7 @@ impl RmtDeskApp {
             viewer_active_flag,
             host_prefs,
             file_receive_dir_tx,
+            file_permission_tx,
             host_dispatch_task: Some(host_dispatch_task),
             pending_consent: None,
             active_host_stats: None,
@@ -352,11 +354,15 @@ impl RmtDeskApp {
     }
 
     pub(super) fn sync_host_prefs(&self) {
+        self.file_permission_tx.send_if_modified(|allowed| {
+            let changed = *allowed != self.config.allow_file_transfer;
+            *allowed = self.config.allow_file_transfer;
+            changed
+        });
         if let Ok(mut prefs) = self.host_prefs.lock() {
             *prefs = HostRuntimePrefs {
                 auto_clipboard: self.config.auto_clipboard,
                 share_audio_default: self.config.share_audio_default,
-                allow_file_transfer: self.config.allow_file_transfer,
             };
         }
     }
@@ -542,6 +548,7 @@ impl RmtDeskApp {
                 viewer_active_flag: Arc::clone(&self.viewer_active_flag),
                 host_prefs: Arc::clone(&self.host_prefs),
                 file_receive_dir_rx: self.file_receive_dir_tx.subscribe(),
+                file_permission_rx: self.file_permission_tx.subscribe(),
                 ctx: ctx.clone(),
                 ui_events: self.host_ui_ev_tx.clone(),
             },
@@ -774,7 +781,11 @@ impl RmtDeskApp {
         if let Some(msg) = viewer_ended_msg {
             let normal = matches!(
                 msg.as_str(),
-                "已结束远程会话" | "被控方已结束共享" | "已停止本机共享" | "应用已退出"
+                "已结束远程会话"
+                    | "被控方已结束共享"
+                    | "已停止本机共享"
+                    | "应用已退出"
+                    | "被控端已关闭远程协助"
             ) || (msg.is_empty() && self.viewer_connected);
             if !normal && !msg.trim().is_empty() {
                 self.connection_form.set_error(msg);

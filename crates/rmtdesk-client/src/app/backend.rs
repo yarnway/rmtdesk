@@ -8,6 +8,7 @@ pub(super) struct HostDispatcherDeps {
     pub(super) viewer_active_flag: Arc<AtomicBool>,
     pub(super) host_prefs: Arc<StdMutex<HostRuntimePrefs>>,
     pub(super) file_receive_dir_rx: watch::Receiver<PathBuf>,
+    pub(super) file_permission_rx: watch::Receiver<bool>,
     pub(super) ctx: egui::Context,
     pub(super) ui_events: std::sync::mpsc::Sender<HostEvent>,
 }
@@ -20,16 +21,13 @@ pub(super) fn spawn_host_background_dispatcher(
     let rt_inner = rt.clone();
     rt.spawn(async move {
         while let Some(pair) = pair_rx_async.recv().await {
-            if deps.viewer_active_flag.load(Ordering::SeqCst) {
-                continue;
-            }
             let (ev_tx, mut ev_rx) = mpsc::channel::<HostEvent>(64);
             let (ctrl_tx, ctrl_rx) = mpsc::channel::<HostControlCmd>(32);
             {
                 let Ok(mut slot) = deps.host_ctrl_slot.lock() else {
                     continue;
                 };
-                if slot.is_some() {
+                if slot.is_some() || deps.viewer_active_flag.load(Ordering::SeqCst) {
                     continue;
                 }
                 *slot = Some(ctrl_tx.clone());
@@ -42,7 +40,6 @@ pub(super) fn spawn_host_background_dispatcher(
                 .unwrap_or(HostRuntimePrefs {
                     auto_clipboard: true,
                     share_audio_default: true,
-                    allow_file_transfer: true,
                 });
             let native_capture = matches!(deps.capture_source, CaptureSource::Native);
             let cfg = HostSessionConfig {
@@ -54,7 +51,8 @@ pub(super) fn spawn_host_background_dispatcher(
                 },
                 file_receive_dir: deps.file_receive_dir_rx.clone(),
                 auto_clipboard: prefs.auto_clipboard,
-                allow_file_transfer: prefs.allow_file_transfer,
+                allow_file_transfer: false,
+                live_file_permission: Some(deps.file_permission_rx.clone()),
                 auto_accept: false,
                 auto_accept_allow_control: true,
                 auto_accept_allow_audio: prefs.share_audio_default,

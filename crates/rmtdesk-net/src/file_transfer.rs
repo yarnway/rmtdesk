@@ -81,7 +81,9 @@ pub fn sanitize_file_name(raw: &str) -> String {
             other => other,
         })
         .collect();
-    let mut trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.').to_string();
+    let mut trimmed = cleaned
+        .trim_matches(|c: char| c.is_whitespace() || c == '.')
+        .to_string();
     if trimmed.is_empty() {
         return "received_file.bin".to_string();
     }
@@ -95,7 +97,11 @@ pub fn sanitize_file_name(raw: &str) -> String {
         };
         let max_stem = 180usize.saturating_sub(ext_part.chars().count());
         let stem: String = trimmed.chars().take(max_stem).collect();
-        trimmed = format!("{}{}", stem.trim_end_matches(|c: char| c.is_whitespace() || c == '.'), ext_part);
+        trimmed = format!(
+            "{}{}",
+            stem.trim_end_matches(|c: char| c.is_whitespace() || c == '.'),
+            ext_part
+        );
     }
     let stem = Path::new(&trimmed)
         .file_stem()
@@ -405,6 +411,16 @@ impl AsyncIncomingTransfers {
         })
         .await;
     }
+
+    pub async fn cancel_all(&self) {
+        let inner = Arc::clone(&self.inner);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut manager) = inner.lock() {
+                manager.active.clear();
+            }
+        })
+        .await;
+    }
 }
 
 #[cfg(test)]
@@ -448,5 +464,27 @@ mod tests {
         ] {
             assert_eq!(fs::read(path).unwrap(), b"test");
         }
+    }
+
+    #[tokio::test]
+    async fn revoking_file_access_discards_partial_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let transfers = AsyncIncomingTransfers::default();
+        let digest = Sha256::digest(b"test").into();
+        transfers
+            .on_offer(
+                directory.path().to_owned(),
+                1,
+                "report.txt".into(),
+                4,
+                digest,
+            )
+            .await
+            .unwrap();
+        transfers.on_chunk(1, 0, b"te".to_vec()).await.unwrap();
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        transfers.cancel_all().await;
+        assert!(transfers.on_chunk(1, 2, b"st".to_vec()).await.is_err());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 }

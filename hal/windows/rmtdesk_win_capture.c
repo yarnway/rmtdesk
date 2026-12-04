@@ -112,14 +112,8 @@ static int init_dxgi(RmtdeskCapturer* cap) {
 
     IDXGIAdapter1* best_adapter = NULL;
     IDXGIOutput* best_output = NULL;
-    IDXGIAdapter1* fallback_adapter = NULL;
-    IDXGIOutput* fallback_output = NULL;
     DXGI_OUTPUT_DESC best_desc;
-    DXGI_OUTPUT_DESC fallback_desc;
     ZeroMemory(&best_desc, sizeof(best_desc));
-    ZeroMemory(&fallback_desc, sizeof(fallback_desc));
-
-    uint32_t global_output_idx = 0;
 
     for (UINT ai = 0; ; ai++) {
         IDXGIAdapter1* adapter = NULL;
@@ -140,20 +134,13 @@ static int init_dxgi(RmtdeskCapturer* cap) {
                 int rect_match = (desc.DesktopCoordinates.left == cap->mon_left &&
                                   desc.DesktopCoordinates.top == cap->mon_top &&
                                   dw == cap->width && dh == cap->height);
-                if ((dev_match || rect_match) && !best_output) {
+                if ((cap->mon_device[0] != L'\0' ? dev_match : rect_match) && !best_output) {
                     best_adapter = adapter;
                     IDXGIAdapter1_AddRef(best_adapter);
                     best_output = output;
                     best_desc = desc;
                     output = NULL;
-                } else if (!fallback_output && global_output_idx == cap->monitor_index) {
-                    fallback_adapter = adapter;
-                    IDXGIAdapter1_AddRef(fallback_adapter);
-                    fallback_output = output;
-                    fallback_desc = desc;
-                    output = NULL;
                 }
-                global_output_idx++;
             }
             if (output) IDXGIOutput_Release(output);
             if (best_output) break;
@@ -164,14 +151,9 @@ static int init_dxgi(RmtdeskCapturer* cap) {
 
     IDXGIFactory1_Release(factory);
 
-    IDXGIAdapter1* chosen_adapter = best_output ? best_adapter : fallback_adapter;
-    IDXGIOutput* chosen_output = best_output ? best_output : fallback_output;
-    DXGI_OUTPUT_DESC chosen_desc = best_output ? best_desc : fallback_desc;
-
-    if (best_output && fallback_output) {
-        IDXGIOutput_Release(fallback_output);
-        IDXGIAdapter1_Release(fallback_adapter);
-    }
+    IDXGIAdapter1* chosen_adapter = best_adapter;
+    IDXGIOutput* chosen_output = best_output;
+    DXGI_OUTPUT_DESC chosen_desc = best_desc;
 
     if (!chosen_adapter || !chosen_output) {
         if (chosen_output) IDXGIOutput_Release(chosen_output);
@@ -226,6 +208,23 @@ static int init_dxgi(RmtdeskCapturer* cap) {
     return RMTDESK_OK;
 }
 
+static int selected_gdi_display_is_available(const RmtdeskCapturer* cap) {
+    POINT center = {
+        cap->mon_left + (LONG)(cap->width / 2),
+        cap->mon_top + (LONG)(cap->height / 2)
+    };
+    HMONITOR monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONULL);
+    MONITORINFOEXW info;
+    ZeroMemory(&info, sizeof(info));
+    info.cbSize = sizeof(info);
+    if (!monitor || !GetMonitorInfoW(monitor, (MONITORINFO*)&info)) return 0;
+    RECT rect = info.rcMonitor;
+    return (cap->mon_device[0] == L'\0' || wcscmp(cap->mon_device, info.szDevice) == 0)
+        && rect.left == cap->mon_left && rect.top == cap->mon_top
+        && (uint32_t)(rect.right - rect.left) == cap->width
+        && (uint32_t)(rect.bottom - rect.top) == cap->height;
+}
+
 static void overlay_cursor(RmtdeskCapturer* cap) {
     CURSORINFO ci;
     ZeroMemory(&ci, sizeof(ci));
@@ -257,6 +256,9 @@ static void overlay_cursor(RmtdeskCapturer* cap) {
 }
 
 static int capture_gdi_into_raw(RmtdeskCapturer* cap) {
+    if (!cap->capture_all_monitors && !selected_gdi_display_is_available(cap)) {
+        return RMTDESK_ERR_ACCESS_LOST;
+    }
     HDC screen_dc = GetDC(NULL);
     if (!screen_dc) return RMTDESK_ERR_PLATFORM;
     BOOL ok = BitBlt(cap->mem_dc, 0, 0, (int)cap->width, (int)cap->height,
@@ -301,7 +303,10 @@ RmtdeskCapturer* rmtdesk_capture_create(uint32_t monitor_index) {
         free(cap);
         return NULL;
     }
-    if (monitor_index >= count) monitor_index = 0;
+    if (monitor_index >= count) {
+        free(cap);
+        return NULL;
+    }
 
     cap->monitor_index = monitor_index;
     cap->mon_left = mons[monitor_index].left;

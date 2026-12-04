@@ -65,6 +65,20 @@ impl RmtDeskApp {
             return;
         }
 
+        // Claim the outgoing session under the same lock the host dispatcher uses.
+        let reserved = self.host_ctrl_slot.lock().is_ok_and(|slot| {
+            if slot.is_some() {
+                return false;
+            }
+            self.viewer_active_flag.store(true, Ordering::SeqCst);
+            true
+        });
+        if !reserved {
+            self.connection_form
+                .set_error(text!(language, StopSharingBeforeConnecting));
+            return;
+        }
+
         if self.config.default_view_only != self.view_only_mode {
             self.config.default_view_only = self.view_only_mode;
             self.persist_config();
@@ -99,7 +113,6 @@ impl RmtDeskApp {
             old.abort();
         }
         self.viewer = Some(handle);
-        self.viewer_active_flag.store(true, Ordering::SeqCst);
         self.viewer_phase = Some(ViewerPhase::Connecting(ViewerConnectStage::Locating));
         self.connection_form.clear_code();
         self.notice = None;

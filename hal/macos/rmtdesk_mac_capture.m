@@ -40,7 +40,10 @@ RmtdeskCapturer* rmtdesk_capture_create(uint32_t monitor_index) {
         cap->height = (uint32_t)(vh > 0 ? vh : 1080);
         return cap;
     }
-    if (monitor_index >= count) monitor_index = 0;
+    if (monitor_index >= count) {
+        free(cap);
+        return NULL;
+    }
     cap->display_id = ids[monitor_index];
     cap->width = (uint32_t)CGDisplayPixelsWide(cap->display_id);
     cap->height = (uint32_t)CGDisplayPixelsHigh(cap->display_id);

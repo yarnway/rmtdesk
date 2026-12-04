@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 use tracing::info;
+use zeroize::Zeroizing;
 
 use rmtdesk_proto::identity::DeviceId;
 use rmtdesk_proto::session::{InputEvent, MonitorInfo, NetworkFeedback, QualityPreset, SessionMsg};
@@ -199,7 +200,7 @@ struct ViewerSessionCtx {
 }
 
 pub(super) struct ViewerAttemptParams {
-    pub code: String,
+    pub code: Zeroizing<String>,
     pub reconnect_token_in: Option<[u8; 32]>,
     pub quality: QualityPreset,
     pub transport_pref: TransportPreference,
@@ -226,6 +227,7 @@ async fn run_viewer_with_auto_reconnect(
     initial_pref: TransportPreference,
     mut cmd_rx: mpsc::Receiver<ViewerCmd>,
 ) {
+    let mut initial_code = Zeroizing::new(initial_code);
     let mut reconnect_token: Option<[u8; 32]> = None;
     let mut reconnect_count = 0u32;
     let mut consecutive_retries = 0u32;
@@ -239,11 +241,7 @@ async fn run_viewer_with_auto_reconnect(
         };
 
         let attempt = ViewerAttemptParams {
-            code: if reconnect_token.is_some() {
-                String::new()
-            } else {
-                initial_code.clone()
-            },
+            code: Zeroizing::new(std::mem::take(&mut *initial_code)),
             reconnect_token_in: reconnect_token,
             quality,
             transport_pref: pref,
@@ -391,7 +389,7 @@ pub(super) async fn cancellable<F: std::future::Future>(
 
 async fn run_viewer_single_attempt(
     ctx: &ViewerSessionCtx,
-    params: ViewerAttemptParams,
+    mut params: ViewerAttemptParams,
     cmd_rx: &mut mpsc::Receiver<ViewerCmd>,
 ) -> AttemptOutcome {
     let target_id = ctx.target_id;
@@ -419,7 +417,8 @@ async fn run_viewer_single_attempt(
         encoder_hardware,
         encoder_name,
         active_reconnect_token,
-    } = match viewer_handshake_and_auth(&ctx.signaling, target_id, &params, phase_tx, cmd_rx).await
+    } = match viewer_handshake_and_auth(&ctx.signaling, target_id, &mut params, phase_tx, cmd_rx)
+        .await
     {
         Ok(started) => started,
         Err(outcome) => return outcome,
