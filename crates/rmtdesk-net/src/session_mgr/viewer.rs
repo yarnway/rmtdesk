@@ -47,11 +47,19 @@ pub struct ViewerStats {
 
 #[derive(Debug, Clone)]
 pub enum ViewerPhase {
-    Connecting(String),
+    Connecting(ViewerConnectStage),
     WaitingHostConsent { host_name: String, host_os: OsKind },
     Streaming(ViewerStats),
     Reconnecting { attempt: u32, reason: String },
+    PeerOffline,
     Ended(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerConnectStage {
+    Locating,
+    Securing,
+    Verifying,
 }
 
 pub enum ViewerCmd {
@@ -137,7 +145,8 @@ pub fn start_viewer_session_with_audio(
 ) -> ViewerHandle {
     let quality = local_video_quality(quality);
     let (cmd_tx, cmd_rx) = mpsc::channel::<ViewerCmd>(256);
-    let (phase_tx, phase_rx) = watch::channel(ViewerPhase::Connecting("正在查找远端设备…".into()));
+    let (phase_tx, phase_rx) =
+        watch::channel(ViewerPhase::Connecting(ViewerConnectStage::Locating));
     let (frame_tx, frame_rx) = watch::channel::<Option<DecodedVideoFrame>>(None);
     let (transfer_tx, transfer_rx) = watch::channel::<Option<FileTransferProgress>>(None);
     let auto_clipboard = Arc::new(AtomicBool::new(true));
@@ -200,6 +209,7 @@ pub(super) struct ViewerAttemptParams {
 
 pub(super) enum AttemptOutcome {
     UserOrPeerEnded(String),
+    PeerOffline,
     UnexpectedDrop {
         reason: String,
         reconnect_token: [u8; 32],
@@ -245,6 +255,10 @@ async fn run_viewer_with_auto_reconnect(
         let outcome = run_viewer_single_attempt(&ctx, attempt, &mut cmd_rx).await;
 
         match outcome {
+            AttemptOutcome::PeerOffline => {
+                let _ = ctx.phase_tx.send(ViewerPhase::PeerOffline);
+                return;
+            }
             AttemptOutcome::UserOrPeerEnded(msg) | AttemptOutcome::FatalError(msg) => {
                 let _ = ctx.phase_tx.send(ViewerPhase::Ended(msg));
                 return;
@@ -280,8 +294,10 @@ async fn run_viewer_with_auto_reconnect(
                     %reason,
                     "transport dropped unexpectedly; attempting seamless reconnect"
                 );
-                // Short backoff while checking if user cancelled
-                let sleep = tokio::time::sleep(Duration::from_millis(600));
+                // Match signaling recovery without making every viewer retry at once.
+                let backoff_ms = 600u64 * (1 << (consecutive_retries - 1).min(2));
+                let jitter_ms = rand::random::<u64>() % 180;
+                let sleep = tokio::time::sleep(Duration::from_millis(backoff_ms + jitter_ms));
                 tokio::pin!(sleep);
                 loop {
                     tokio::select! {
@@ -322,6 +338,38 @@ async fn run_viewer_with_auto_reconnect(
             }
         }
     }
+}
+
+fn coalesce_motion(
+    mut input: InputEvent,
+    commands: &mut mpsc::Receiver<ViewerCmd>,
+) -> (InputEvent, Option<ViewerCmd>) {
+    if !matches!(
+        input,
+        InputEvent::MouseMove { .. } | InputEvent::MouseMoveRelative { .. }
+    ) {
+        return (input, None);
+    }
+    for _ in 0..32 {
+        let Ok(next) = commands.try_recv() else { break };
+        match (&mut input, next) {
+            (
+                previous @ InputEvent::MouseMove { .. },
+                ViewerCmd::SendInput(sample @ InputEvent::MouseMove { .. }),
+            ) => {
+                *previous = sample;
+            }
+            (
+                InputEvent::MouseMoveRelative { dx, dy },
+                ViewerCmd::SendInput(InputEvent::MouseMoveRelative { dx: x, dy: y }),
+            ) => {
+                *dx = dx.saturating_add(x);
+                *dy = dy.saturating_add(y);
+            }
+            (_, command) => return (input, Some(command)),
+        }
+    }
+    (input, None)
 }
 
 pub(super) async fn cancellable<F: std::future::Future>(
@@ -390,16 +438,18 @@ async fn run_viewer_single_attempt(
         };
     }
     audio_muted.store(!(initial_audio && allow_audio), Ordering::Relaxed);
+    // The UI may retain the last texture, but it cannot receive input until fresh video arrives.
+    frame_tx.send_replace(None);
     let audio_settings =
         play_audio_to_os.then(|| (Arc::clone(audio_muted), Arc::clone(audio_vol_bits)));
-    let media = match cancellable(ViewerMedia::start(frame_tx.clone(), audio_settings), cmd_rx).await
-    {
-        Some(Ok(media)) => media,
-        Some(Err(error)) => {
-            return AttemptOutcome::FatalError(format!("无法启动远端画面解码：{error}"));
-        }
-        None => return AttemptOutcome::UserOrPeerEnded("已取消连接".into()),
-    };
+    let media =
+        match cancellable(ViewerMedia::start(frame_tx.clone(), audio_settings), cmd_rx).await {
+            Some(Ok(media)) => media,
+            Some(Err(error)) => {
+                return AttemptOutcome::FatalError(format!("无法启动远端画面解码：{error}"));
+            }
+            None => return AttemptOutcome::UserOrPeerEnded("已取消连接".into()),
+        };
 
     let mut stats = ViewerStats {
         target_id,
@@ -450,6 +500,7 @@ async fn run_viewer_single_attempt(
     let mut last_fb_time = Instant::now();
     let mut last_pli_sent: Option<Instant> = None;
     let mut heartbeat = SessionHeartbeat::new(Instant::now());
+    let mut pending_command = None;
 
     let outcome = loop {
         tokio::select! {
@@ -498,7 +549,8 @@ async fn run_viewer_single_attempt(
                 }
                 let dt = last_fb_time.elapsed().as_secs_f32().max(0.1);
                 last_fb_time = Instant::now();
-                let fps = frames_in_window as f32 / dt;
+                let wire_fps = frames_in_window as f32 / dt;
+                let decoded_frames = media.take_decoded_frames();
                 let mbps = (bytes_in_window as f32 * 8.0) / (dt * 1_000_000.0);
                 let total_expected = frames_in_window.saturating_add(seq_gaps_in_window);
                 let loss_permille = seq_gaps_in_window
@@ -512,12 +564,16 @@ async fn run_viewer_single_attempt(
                 if let Some(udp_st) = receiver.udp_stats() {
                     stats.fec_recovered = udp_st.fec_recovered;
                 }
+                let mut pipeline_ms = 0.0;
                 if let Some(ref f) = *frame_tx.borrow() {
                     stats.width = f.width;
                     stats.height = f.height;
                     stats.decode_ms = f.decode_ms;
+                    if decoded_frames > 0 {
+                        pipeline_ms = f.pipeline_ms;
+                    }
                 }
-                stats.fps = fps;
+                stats.fps = decoded_frames as f32 / dt;
                 stats.bitrate_mbps = mbps;
                 stats.loss_percent = loss_permille as f32 / 10.0;
 
@@ -525,8 +581,8 @@ async fn run_viewer_single_attempt(
                 let _ = sender.send_control(&SessionMsg::NetworkFeedback(NetworkFeedback {
                     rtt_ms: stats.rtt_ms,
                     loss_permille,
-                    recv_fps: fps,
-                    decode_ms: stats.decode_ms,
+                    recv_fps: wire_fps,
+                    decode_ms: pipeline_ms,
                 })).await;
             }
             Ok(()) = audio_requested.changed() => {
@@ -541,11 +597,25 @@ async fn run_viewer_single_attempt(
                 }
                 audio_muted.store(!(*audio_requested.borrow() && stats.allow_audio), Ordering::Relaxed);
             }
-            cmd = cmd_rx.recv() => {
+            cmd = async {
+                match pending_command.take() {
+                    Some(cmd) => Some(cmd),
+                    None => cmd_rx.recv().await,
+                }
+            } => {
                 match cmd {
                     Some(ViewerCmd::SendInput(ev)) => {
-                        if stats.allow_control {
-                            let _ = sender.send_control(&SessionMsg::Input(ev)).await;
+                        let (ev, next) = coalesce_motion(ev, cmd_rx);
+                        pending_command = next;
+                        if stats.allow_control && (matches!(&ev, InputEvent::ReleaseAll) || frame_tx.borrow().is_some()) {
+                            if let Err(error) = sender.send_control(&SessionMsg::Input(ev)).await {
+                                break AttemptOutcome::UnexpectedDrop {
+                                    reason: format!("连接中断：{error}"),
+                                    reconnect_token: active_reconnect_token,
+                                    quality: stats.quality,
+                                    host_name: stats.host_name.clone(),
+                                };
+                            }
                         }
                     }
                     Some(ViewerCmd::SetQuality(q)) => {
@@ -587,7 +657,7 @@ async fn run_viewer_single_attempt(
             }
             incoming = receiver.recv() => {
                 match incoming {
-                    Ok(SessionMsg::VideoFrame { seq, timestamp_ms, is_keyframe, width, height, data, .. }) => {
+                    Ok(SessionMsg::VideoFrame { seq, timestamp_ms, is_keyframe, data, .. }) => {
                         if let Some(expected) = expected_seq {
                             let gap = seq.wrapping_sub(expected);
                             if gap >= (1 << 31) {
@@ -600,8 +670,6 @@ async fn run_viewer_single_attempt(
                         decoder_needs_keyframe |= media.take_decode_error();
                         frames_in_window += 1;
                         bytes_in_window += data.len() as u64;
-                        stats.width = width as u32;
-                        stats.height = height as u32;
                         if !decoder_needs_keyframe || is_keyframe {
                             match media.queue_video(seq, timestamp_ms, data) {
                                 Ok(queued) => decoder_needs_keyframe = !queued,
@@ -676,4 +744,42 @@ async fn run_viewer_single_attempt(
     uploads.shutdown(transfer_tx).await;
     media.shutdown().await;
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_pointer_moves_stop_at_the_next_reliable_input() {
+        let (send, mut receive) = mpsc::channel(5);
+        send.try_send(ViewerCmd::SendInput(InputEvent::MouseMoveRelative {
+            dx: 4,
+            dy: -2,
+        }))
+        .unwrap();
+        send.try_send(ViewerCmd::SendInput(InputEvent::ReleaseAll))
+            .unwrap();
+        send.try_send(ViewerCmd::SendInput(InputEvent::MouseMoveRelative {
+            dx: 10,
+            dy: 10,
+        }))
+        .unwrap();
+        let (motion, next) = coalesce_motion(
+            InputEvent::MouseMoveRelative { dx: -1, dy: 3 },
+            &mut receive,
+        );
+        assert!(matches!(
+            motion,
+            InputEvent::MouseMoveRelative { dx: 3, dy: 1 }
+        ));
+        assert!(matches!(
+            next,
+            Some(ViewerCmd::SendInput(InputEvent::ReleaseAll))
+        ));
+        assert!(matches!(
+            receive.try_recv().unwrap(),
+            ViewerCmd::SendInput(InputEvent::MouseMoveRelative { dx: 10, dy: 10 })
+        ));
+    }
 }

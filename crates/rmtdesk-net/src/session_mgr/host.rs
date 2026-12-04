@@ -237,7 +237,7 @@ pub async fn run_host_session(
     // Issue ephemeral reconnect token for mid-session seamless failover!
     let reconnect_token = {
         let mut inv = invites.lock().await;
-        inv.issue_reconnect_token(ReconnectGrant {
+        inv.issue_reconnect_token(pair.from_device_id, ReconnectGrant {
             allow_control,
             allow_audio,
             monitor_index: active_monitor,

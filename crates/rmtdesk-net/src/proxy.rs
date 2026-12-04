@@ -69,7 +69,7 @@ pub fn is_loopback_server(server: &str) -> bool {
     })
 }
 
-fn authority_host(authority: &str) -> io::Result<&str> {
+pub(crate) fn authority_host(authority: &str) -> io::Result<&str> {
     let (host, _) = authority
         .rsplit_once(':')
         .filter(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p != 0))

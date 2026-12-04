@@ -1,4 +1,4 @@
-use crate::i18n::{peer_notice, text};
+use crate::i18n::{peer_notice, text, Language};
 
 use std::{path::PathBuf, time::Duration};
 
@@ -10,15 +10,15 @@ use rmtdesk_ffi::platform::{clipboard_get_text, pick_file_to_send};
 use rmtdesk_net::file_transfer::{FileTransferProgress, TransferStatus};
 use rmtdesk_net::session_mgr::{DecodedVideoFrame, ViewerCmd, ViewerPhase, ViewerStats};
 use rmtdesk_proto::session::{InputEvent, MouseMode, ShortcutKind, ALL_MONITORS_INDEX};
-use rmtdesk_proto::signaling::ActiveTransportKind;
 use tokio::{runtime::Handle as TokioHandle, sync::mpsc::error::TrySendError};
 
-use crate::icons::{draw_icon, paint_icon, Icon};
+use crate::icons::{draw_icon, Icon};
 use crate::theme::{
-    danger_button, hairline_divider, icon_close_button, icon_pill_button, secondary_button,
-    status_pill, viewer_overlay_frame, Palette,
+    danger_button, icon_close_button, icon_pill_button, inset_plate, secondary_button,
+    viewer_overlay_frame, Palette,
 };
 
+use super::session_ui::{connection_error, session_section_label};
 use super::{format_monitor_short_label, truncate_str, RmtDeskApp};
 
 impl RmtDeskApp {
@@ -26,10 +26,14 @@ impl RmtDeskApp {
         let language = self.config.language;
         let dp = Palette::for_mode(true);
         let phase = self.viewer_phase.clone();
+        let video_ready = self
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.frame_rx.borrow().is_some());
         let mut disconnect_clicked = false;
         let mut cmd_queue: Vec<ViewerCmd> = Vec::new();
 
-        if self.config.enable_remote_hotkeys {
+        if self.config.enable_remote_hotkeys && !self.close_confirm_open {
             let (f11, toggle_watch, next_mon, disc_key) = ctx.input(|i| {
                 let ctrl_alt = i.modifiers.ctrl && i.modifiers.alt;
                 (
@@ -63,15 +67,20 @@ impl RmtDeskApp {
                 disconnect_clicked = true;
             }
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let dismissible = self.monitor_popover_open || self.session_options_open;
+        if !self.close_confirm_open
+            && dismissible
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             if self.monitor_popover_open {
                 self.monitor_popover_open = false;
-            } else if self.pill_expanded {
-                self.pill_expanded = false;
+            } else if self.session_options_open {
+                self.session_options_open = false;
             }
         }
 
         let allow_drop = matches!(&phase, Some(ViewerPhase::Streaming(s)) if s.allow_control)
+            && video_ready
             && !self.view_only_mode
             && !self.close_confirm_open;
         let (hovering_files, dropped_paths): (bool, Vec<PathBuf>) = if !allow_drop {
@@ -90,20 +99,25 @@ impl RmtDeskApp {
             })
         };
         for p in dropped_paths {
-            self.transfer_dismissed_id = 0;
             cmd_queue.push(ViewerCmd::SendFile(p));
         }
 
-        let monitor_stats = match &phase {
-            Some(ViewerPhase::Streaming(stats)) => Some((stats, true)),
-            Some(ViewerPhase::Reconnecting { .. }) => {
-                self.viewer_reconnect_stats.as_ref().map(|stats| (stats, false))
-            }
+        let reconnect_stats = self.viewer_reconnect_stats.clone();
+        let header = match &phase {
+            Some(ViewerPhase::Streaming(stats)) => Some((stats, None)),
+            Some(ViewerPhase::Reconnecting { attempt, .. }) => reconnect_stats
+                .as_ref()
+                .map(|stats| (stats, Some(*attempt))),
             _ => None,
         };
-        let has_monitor_tabs = monitor_stats.is_some_and(|(stats, _)| stats.monitors.len() > 1);
-        if let Some((stats, interactive)) = monitor_stats.filter(|_| has_monitor_tabs) {
-            self.render_viewer_monitor_tabs(ctx, stats, interactive, &mut cmd_queue);
+        if let Some((stats, attempt)) = header {
+            self.render_session_header(
+                ctx,
+                stats,
+                attempt,
+                &mut cmd_queue,
+                &mut disconnect_clicked,
+            );
         }
 
         egui::CentralPanel::default()
@@ -123,8 +137,10 @@ impl RmtDeskApp {
 
                 match &phase {
                     Some(ViewerPhase::Streaming(stats)) => {
-                        let effective_control =
-                            stats.allow_control && !self.view_only_mode && !self.close_confirm_open;
+                        let effective_control = video_ready
+                            && stats.allow_control
+                            && !self.view_only_mode
+                            && !self.close_confirm_open;
                         if let (Some(ref tex), Some(draw_rect)) =
                             (&self.video_texture, active_draw_rect)
                         {
@@ -155,10 +171,6 @@ impl RmtDeskApp {
                             for ev in events {
                                 cmd_queue.push(ViewerCmd::SendInput(ev));
                             }
-                        } else {
-                            ui.centered_and_justified(|ui| {
-                                ui.spinner();
-                            });
                         }
 
                         if hovering_files && effective_control {
@@ -172,12 +184,7 @@ impl RmtDeskApp {
                                         .inner_margin(Margin::symmetric(34.0, 22.0))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
-                                                draw_icon(
-                                                    ui,
-                                                    Icon::Download,
-                                                    20.0,
-                                                    dp.accent_text,
-                                                );
+                                                draw_icon(ui, Icon::Download, 20.0, dp.accent_text);
                                                 ui.label(
                                                     RichText::new(text!(language, DropToSend))
                                                         .size(16.0)
@@ -188,94 +195,8 @@ impl RmtDeskApp {
                                         });
                                 });
                         }
-
-                        if let Some(prog) = self.latest_transfer.clone() {
-                            egui::Area::new(egui::Id::new("file_transfer_toast"))
-                                .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
-                                .show(ctx, |ui| {
-                                    ui.set_style(ctx.style_of(egui::Theme::Dark));
-                                    viewer_overlay_frame(dp)
-                                        .rounding(Rounding::same(12.0))
-                                        .show(ui, |ui| {
-                                            ui.set_min_width(250.0);
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(truncate_str(
-                                                        &prog.file_name,
-                                                        26,
-                                                    ))
-                                                    .strong()
-                                                    .size(12.5)
-                                                    .color(Color32::WHITE),
-                                                );
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        if icon_close_button(
-                                                            ui,
-                                                            dp,
-                                                            text!(language, Close),
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            self.transfer_dismissed_id =
-                                                                prog.transfer_id;
-                                                            self.latest_transfer = None;
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                            let frac = if prog.total_bytes > 0 {
-                                                (prog.transferred_bytes as f32
-                                                    / prog.total_bytes as f32)
-                                                    .clamp(0.0, 1.0)
-                                            } else {
-                                                1.0
-                                            };
-                                            ui.add_space(5.0);
-                                            ui.add(
-                                                egui::ProgressBar::new(frac)
-                                                    .desired_height(5.0)
-                                                    .fill(dp.input_focus),
-                                            );
-                                            ui.add_space(5.0);
-                                            let status_color = match &prog.status {
-                                                TransferStatus::Failed(_) => dp.danger_text,
-                                                TransferStatus::Completed(_) => dp.success_text,
-                                                TransferStatus::Transferring
-                                                | TransferStatus::Cancelled => dp.accent_text,
-                                            };
-                                            let status_line = match &prog.status {
-                                                TransferStatus::Transferring => format!(
-                                                    "{:.0}% · {:.1} MB/s",
-                                                    frac * 100.0,
-                                                    prog.speed_mbps
-                                                ),
-                                                TransferStatus::Completed(message)
-                                                | TransferStatus::Failed(message) => {
-                                                    peer_notice(language, message).into_owned()
-                                                }
-                                                TransferStatus::Cancelled => {
-                                                    text!(language, TransferCancelled).into()
-                                                }
-                                            };
-                                            ui.label(
-                                                RichText::new(status_line)
-                                                    .size(11.5)
-                                                    .color(status_color),
-                                            );
-                                        });
-                                });
-                        }
-
-                        self.render_floating_pill(
-                            ctx,
-                            stats,
-                            &mut cmd_queue,
-                            &mut disconnect_clicked,
-                        );
                     }
-                    Some(ViewerPhase::Reconnecting { attempt, .. }) => {
+                    Some(ViewerPhase::Reconnecting { .. }) => {
                         if let (Some(ref tex), Some(draw_rect)) =
                             (&self.video_texture, active_draw_rect)
                         {
@@ -289,84 +210,13 @@ impl RmtDeskApp {
                                 Color32::WHITE,
                             );
                         }
-                        egui::Area::new(egui::Id::new("reconnect_overlay"))
-                            .anchor(
-                                Align2::RIGHT_TOP,
-                                Vec2::new(-12.0, if has_monitor_tabs { 48.0 } else { 12.0 }),
-                            )
-                            .show(ctx, |ui| {
-                                ui.set_style(ctx.style_of(egui::Theme::Dark));
-                                viewer_overlay_frame(dp)
-                                    .inner_margin(Margin::symmetric(10.0, 6.0))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.add(egui::Spinner::new().size(14.0).color(dp.warning));
-                                            ui.label(RichText::new(text!(language, Reconnecting))
-                                                .color(dp.warning_text))
-                                                .on_hover_text(text!(language, AutoReconnect, attempt = attempt));
-                                            if secondary_button(
-                                                ui,
-                                                dp,
-                                                text!(language, Disconnect),
-                                                28.0,
-                                            )
-                                            .on_hover_text(text!(language, DisconnectAndReturn))
-                                            .clicked()
-                                            {
-                                                disconnect_clicked = true;
-                                            }
-                                        });
-                                    });
-                            });
-                    }
-                    Some(ViewerPhase::Connecting(status)) => {
-                        ui.centered_and_justified(|ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.spinner();
-                                ui.add_space(12.0);
-                                ui.label(
-                                    RichText::new(peer_notice(language, status).as_ref())
-                                        .size(15.5)
-                                        .color(Color32::WHITE),
-                                );
-                                ui.add_space(14.0);
-                                if secondary_button(ui, dp, text!(language, Cancel), 32.0)
-                                    .clicked()
-                                {
-                                    disconnect_clicked = true;
-                                }
-                            });
-                        });
-                    }
-                    Some(ViewerPhase::WaitingHostConsent { host_name, .. }) => {
-                        ui.centered_and_justified(|ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.spinner();
-                                ui.add_space(12.0);
-                                ui.label(
-                                    RichText::new(text!(
-                                        language,
-                                        WaitingForApproval,
-                                        host_name = peer_notice(language, host_name)
-                                    ))
-                                    .size(15.5)
-                                    .color(dp.accent_text),
-                                );
-                                ui.add_space(14.0);
-                                if secondary_button(ui, dp, text!(language, Cancel), 32.0)
-                                    .clicked()
-                                {
-                                    disconnect_clicked = true;
-                                }
-                            });
-                        });
                     }
                     _ => {}
                 }
             });
 
         if disconnect_clicked {
-            self.disconnect_viewer_now(ctx, None);
+            self.disconnect_viewer_now(ctx);
             return;
         }
 
@@ -375,7 +225,8 @@ impl RmtDeskApp {
             // while a saturated queue could have dropped a key/button release.
             if self.release_input_pending {
                 self.release_input_pending = matches!(
-                    v.cmd_tx.try_send(ViewerCmd::SendInput(InputEvent::ReleaseAll)),
+                    v.cmd_tx
+                        .try_send(ViewerCmd::SendInput(InputEvent::ReleaseAll)),
                     Err(TrySendError::Full(_))
                 );
             }
@@ -416,514 +267,425 @@ impl RmtDeskApp {
         }
     }
 
-    fn render_viewer_monitor_tabs(
-        &self,
-        ctx: &egui::Context,
-        stats: &ViewerStats,
-        interactive: bool,
-        cmd_queue: &mut Vec<ViewerCmd>,
-    ) {
-        let language = self.config.language;
-        let dp = Palette::for_mode(true);
-        let compact = ctx.screen_rect().width() < 650.0;
-        egui::TopBottomPanel::top("viewer_monitor_tabs")
-            .exact_height(38.0)
-            .frame(
-                Frame::none()
-                    .fill(Color32::from_rgb(13, 18, 28))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 41, 60)))
-                    .inner_margin(Margin {
-                        left: 12.0,
-                        right: 12.0,
-                        top: 5.0,
-                        bottom: 0.0,
-                    }),
-            )
-            .show(ctx, |ui| {
-                if !interactive {
-                    ui.disable();
-                }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-
-                    let paint_page_tab = |ui: &mut egui::Ui,
-                                          icon: Icon,
-                                          title: &str,
-                                          sub: Option<&str>,
-                                          active: bool|
-                     -> egui::Response {
-                        let title_galley = ui.painter().layout_no_wrap(
-                            title.to_string(),
-                            egui::FontId::proportional(12.5),
-                            if active {
-                                Color32::WHITE
-                            } else {
-                                dp.text_secondary
-                            },
-                        );
-                        let sub_galley = sub.map(|s| {
-                            ui.painter().layout_no_wrap(
-                                s.to_string(),
-                                egui::FontId::monospace(10.5),
-                                if active {
-                                    dp.accent_text
-                                } else {
-                                    dp.text_muted
-                                },
-                            )
-                        });
-                        let sub_w = sub_galley.as_ref().map(|g| g.size().x + 6.0).unwrap_or(0.0);
-                        let w =
-                            (12.0 + 13.0 + 6.0 + title_galley.size().x + sub_w + 12.0).max(86.0);
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
-                        let fill = if active {
-                            Color32::from_rgb(24, 34, 54)
-                        } else if resp.hovered() {
-                            Color32::from_rgba_unmultiplied(37, 52, 82, 130)
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let tab_rounding = Rounding {
-                            nw: 8.0,
-                            ne: 8.0,
-                            sw: 0.0,
-                            se: 0.0,
-                        };
-                        ui.painter().rect_filled(rect, tab_rounding, fill);
-                        if active {
-                            ui.painter().rect_stroke(
-                                rect,
-                                tab_rounding,
-                                Stroke::new(1.0_f32, Color32::from_rgb(46, 62, 94)),
-                            );
-                            let bar = egui::Rect::from_min_max(
-                                egui::pos2(rect.left() + 8.0, rect.bottom() - 2.5),
-                                egui::pos2(rect.right() - 8.0, rect.bottom()),
-                            );
-                            ui.painter()
-                                .rect_filled(bar, Rounding::same(1.5), dp.accent);
-                        }
-                        let icon_rect = egui::Rect::from_center_size(
-                            egui::pos2(rect.left() + 18.5, rect.center().y),
-                            Vec2::splat(13.0),
-                        );
-                        paint_icon(
-                            ui.painter(),
-                            icon_rect,
-                            icon,
-                            if active {
-                                dp.accent_text
-                            } else {
-                                dp.text_muted
-                            },
-                        );
-                        let text_x = rect.left() + 30.0;
-                        let title_y = rect.center().y - title_galley.size().y * 0.5;
-                        let title_w = title_galley.size().x;
-                        ui.painter().galley(
-                            egui::pos2(text_x, title_y),
-                            title_galley,
-                            Color32::WHITE,
-                        );
-                        if let Some(sg) = sub_galley {
-                            let sy = rect.center().y - sg.size().y * 0.5 + 0.5;
-                            ui.painter().galley(
-                                egui::pos2(text_x + title_w + 6.0, sy),
-                                sg,
-                                dp.text_muted,
-                            );
-                        }
-                        resp.widget_info(|| {
-                            egui::WidgetInfo::selected(
-                                egui::WidgetType::SelectableLabel,
-                                ui.is_enabled(),
-                                active,
-                                title,
-                            )
-                        });
-                        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                    };
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let refresh_label = text!(language, RefreshDisplays);
-                        let refresh = icon_pill_button(
-                            ui,
-                            dp,
-                            Icon::Refresh,
-                            if compact { "" } else { refresh_label },
-                            false,
-                        );
-                        refresh.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
-                                ui.is_enabled(),
-                                refresh_label,
-                            )
-                        });
-                        if refresh
-                            .on_hover_text(text!(language, RefreshDisplaysHint))
-                            .clicked()
-                        {
-                            cmd_queue.push(ViewerCmd::RefreshMonitors);
-                        }
-
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            egui::ScrollArea::horizontal()
-                                .id_salt("viewer_monitor_pages")
-                                .max_height(32.0)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        let all_active = stats.active_monitor == ALL_MONITORS_INDEX;
-                                        if paint_page_tab(
-                                            ui,
-                                            Icon::Devices,
-                                            text!(language, AllDisplays),
-                                            None,
-                                            all_active,
-                                        )
-                                        .clicked()
-                                            && !all_active
-                                        {
-                                            cmd_queue
-                                                .push(ViewerCmd::SwitchMonitor(ALL_MONITORS_INDEX));
-                                        }
-
-                                        let show_res = ctx.screen_rect().width() >= 760.0;
-                                        for monitor in &stats.monitors {
-                                            let active = stats.active_monitor == monitor.index;
-                                            let number = monitor.index + 1;
-                                            let title = if monitor.is_primary && compact {
-                                                text!(language, CompactPrimaryDisplay, number)
-                                            } else if monitor.is_primary {
-                                                text!(language, PrimaryDisplay, number)
-                                            } else {
-                                                text!(language, DisplayTab, number)
-                                            };
-                                            let resolution =
-                                                format!("{}×{}", monitor.width, monitor.height);
-                                            let response = paint_page_tab(
-                                                ui,
-                                                Icon::Monitor,
-                                                &title,
-                                                show_res.then_some(resolution.as_str()),
-                                                active,
-                                            )
-                                            .on_hover_text(format!(
-                                                "{} · {} · {}",
-                                                title, monitor.name, resolution
-                                            ));
-                                            if response.clicked() && !active {
-                                                cmd_queue
-                                                    .push(ViewerCmd::SwitchMonitor(monitor.index));
-                                            }
-                                        }
-                                    });
-                                });
-                        });
-                    });
-                });
-            });
-    }
-
-    fn render_floating_pill(
+    fn render_session_header(
         &mut self,
         ctx: &egui::Context,
         stats: &ViewerStats,
-        cmd_queue: &mut Vec<ViewerCmd>,
+        reconnect_attempt: Option<u32>,
+        commands: &mut Vec<ViewerCmd>,
         disconnect_clicked: &mut bool,
     ) {
         let language = self.config.language;
-        let dp = Palette::for_mode(true);
-        let mon_count = stats.monitors.len();
-        let active_mon_label =
-            format_monitor_short_label(language, stats.active_monitor, &stats.monitors);
-        let screen_w = ctx.screen_rect().width();
-        let compact = screen_w < 700.0;
-        let is_watch_only = self.view_only_mode || !stats.allow_control;
-        let pill_top = if mon_count > 1 { 48.0 } else { 10.0 };
-
-        let pill_resp = egui::Area::new(egui::Id::new("uu_floating_pill"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, pill_top))
+        let palette = Palette::for_mode(true);
+        let wide = ctx.screen_rect().width() >= 920.0;
+        let has_tabs = stats.monitors.len() > 1;
+        let interactive = reconnect_attempt.is_none();
+        let watch_only = self.view_only_mode || !stats.allow_control;
+        let header = egui::TopBottomPanel::top("viewer_session_header")
+            .frame(
+                Frame::none()
+                    .fill(palette.rail_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.viewer_hairline))
+                    .inner_margin(Margin::symmetric(12.0, 6.0)),
+            )
             .show(ctx, |ui| {
                 ui.set_style(ctx.style_of(egui::Theme::Dark));
-                viewer_overlay_frame(dp)
-                    .rounding(Rounding::same(18.0))
-                    .inner_margin(Margin::symmetric(if compact { 10.0 } else { 14.0 }, 7.0))
-                    .show(ui, |ui| {
-                        ui.set_max_width((screen_w - 32.0).min(650.0));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = if compact { 5.0 } else { 7.0 };
-                            let badge_color = match stats.transport {
-                                ActiveTransportKind::DirectUdpP2p => dp.success,
-                                ActiveTransportKind::UdpRelay => dp.accent,
-                                ActiveTransportKind::TcpRelay => dp.warning,
-                            };
-                            ui.label(RichText::new("●").color(badge_color).size(10.0));
-                            let telemetry = if stats.width == 0 || stats.height == 0 {
-                                if compact {
-                                    text!(language, StartingVideo)
-                                } else {
-                                    text!(language, WaitingForVideo)
-                                }
-                                .to_owned()
-                            } else if compact {
-                                format!("{:.0}fps · {}ms", stats.fps, stats.rtt_ms)
-                            } else {
-                                format!(
-                                    "{}×{} · {:.0}fps · {}ms",
-                                    stats.width, stats.height, stats.fps, stats.rtt_ms
-                                )
-                            };
-                            ui.label(
-                                RichText::new(telemetry)
-                                    .monospace()
-                                    .color(dp.text_primary)
-                                    .size(12.0),
-                            );
-
-                            ui.add_enabled_ui(stats.allow_control, |ui| {
-                                let (ic, lbl) = if is_watch_only {
-                                    (Icon::Eye, text!(language, ViewingMode))
-                                } else {
-                                    (Icon::Mouse, text!(language, ControllingMode))
-                                };
-                                let tip = if is_watch_only {
-                                    text!(language, ViewingModeHint)
-                                } else {
-                                    text!(language, ControllingModeHint)
-                                };
-                                if icon_pill_button(ui, dp, ic, lbl, !is_watch_only)
-                                    .on_hover_text(tip)
-                                    .clicked()
-                                {
-                                    self.toggle_view_only_mode(cmd_queue);
-                                }
-                            });
-
-                            if icon_pill_button(
-                                ui,
-                                dp,
-                                Icon::Monitor,
-                                if compact && mon_count > 1 {
-                                    ""
-                                } else {
-                                    &active_mon_label
-                                },
-                                self.monitor_popover_open,
-                            )
-                            .on_hover_text(text!(language, DisplayLayout))
+                if self.close_confirm_open {
+                    ui.disable();
+                }
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 28.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        if danger_button(ui, palette, text!(language, Disconnect), 28.0)
+                            .on_hover_text(text!(language, DisconnectAndReturn))
                             .clicked()
-                            {
-                                self.monitor_popover_open = !self.monitor_popover_open;
-                            }
+                        {
+                            *disconnect_clicked = true;
+                        }
 
-                            let audio_label = if !stats.allow_audio {
-                                text!(language, RemoteAudioUnavailable)
-                            } else if self.audio_muted {
-                                text!(language, EnableRemoteAudio)
+                        if interactive {
+                            let fullscreen = if self.is_fullscreen {
+                                text!(language, ExitFullscreen)
                             } else {
-                                text!(language, DisableRemoteAudio)
+                                text!(language, Fullscreen)
                             };
-                            let audio_button = ui
-                                .add_enabled_ui(stats.allow_audio, |ui| {
-                                    icon_pill_button(
-                                        ui,
-                                        dp,
-                                        if self.audio_muted || !stats.allow_audio {
-                                            Icon::VolumeOff
-                                        } else {
-                                            Icon::VolumeOn
-                                        },
-                                        "",
-                                        stats.allow_audio && !self.audio_muted,
-                                    )
-                                })
-                                .inner;
-                            audio_button.widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::WidgetType::Checkbox,
-                                    stats.allow_audio,
-                                    stats.allow_audio && !self.audio_muted,
-                                    audio_label,
-                                )
-                            });
-                            if audio_button
-                                .on_hover_text(audio_label)
-                                .on_disabled_hover_text(audio_label)
-                                .clicked()
-                            {
-                                self.audio_muted = !self.audio_muted;
-                                if let Some(viewer) = &self.viewer {
-                                    viewer.set_audio_enabled(!self.audio_muted);
-                                }
-                            }
-                            let details_label = if self.pill_expanded {
-                                text!(language, Collapse)
-                            } else {
-                                text!(language, More)
-                            };
-                            if icon_pill_button(
+                            if session_icon(
                                 ui,
-                                dp,
-                                Icon::Sliders,
-                                if compact { "" } else { details_label },
-                                self.pill_expanded,
+                                palette,
+                                Icon::Fullscreen,
+                                fullscreen,
+                                self.is_fullscreen,
                             )
-                            .on_hover_text(if self.pill_expanded {
-                                text!(language, HideSessionOptions)
-                            } else {
-                                text!(language, ShowSessionOptions)
-                            })
                             .clicked()
-                            {
-                                self.pill_expanded = !self.pill_expanded;
-                            }
-                            if icon_pill_button(ui, dp, Icon::Fullscreen, "", self.is_fullscreen)
-                                .on_hover_text(if self.is_fullscreen {
-                                    text!(language, ExitFullscreen)
-                                } else {
-                                    text!(language, Fullscreen)
-                                })
-                                .clicked()
                             {
                                 self.is_fullscreen = !self.is_fullscreen;
                                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(
                                     self.is_fullscreen,
                                 ));
                             }
-                            if danger_button(ui, dp, text!(language, Disconnect), 28.0).clicked() {
-                                *disconnect_clicked = true;
-                            }
-                        });
 
-                        if self.pill_expanded {
-                            ui.add_space(6.0);
-                            hairline_divider(ui, dp.viewer_hairline);
-                            ui.add_space(6.0);
-
-                            ui.label(
-                                RichText::new(text!(
-                                    language,
-                                    StreamDetails,
-                                    stats.host_name,
-                                    language.transport(stats.transport),
-                                    if stats.encoder_hardware {
-                                        text!(language, HardwareEncoder)
-                                    } else {
-                                        text!(language, SoftwareEncoder)
-                                    },
-                                    stats.bitrate_mbps,
-                                    stats.decode_ms,
-                                    stats.loss_percent
-                                ))
-                                .color(dp.viewer_text_muted)
-                                .size(11.5),
-                            );
-
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                status_pill(
+                            let options_tip = if self.session_options_open {
+                                text!(language, HideSessionOptions)
+                            } else {
+                                text!(language, ShowSessionOptions)
+                            };
+                            let options = if wide {
+                                icon_pill_button(
                                     ui,
-                                    dp.accent,
-                                    text!(language, AutoQuality),
-                                    dp.accent_soft_bg,
-                                    dp.accent_text,
-                                );
+                                    palette,
+                                    Icon::Sliders,
+                                    text!(language, SessionOptions),
+                                    self.session_options_open,
+                                )
+                                .on_hover_text(options_tip)
+                            } else {
+                                session_icon(
+                                    ui,
+                                    palette,
+                                    Icon::Sliders,
+                                    options_tip,
+                                    self.session_options_open,
+                                )
+                            };
+                            let options = if self.latest_transfer.as_ref().is_some_and(|progress| {
+                                matches!(progress.status, TransferStatus::Failed(_))
+                            }) {
+                                let dot = options.rect.right_top() + Vec2::new(-5.0, 5.0);
+                                ui.painter().circle_filled(dot, 2.5, palette.danger);
+                                options.on_hover_text(text!(language, TransferNeedsAttention))
+                            } else {
+                                options
+                            };
+                            if options.clicked() {
+                                self.session_options_open = !self.session_options_open;
+                                self.monitor_popover_open = false;
+                            }
 
-                                if stats.allow_audio {
-                                    draw_icon(ui, Icon::VolumeOn, 14.0, dp.text_secondary);
-                                    let resp = ui.add(
-                                        egui::Slider::new(&mut self.audio_volume, 0.0..=1.5)
-                                            .show_value(false)
-                                            .max_decimals(1),
-                                    );
-                                    if let Some(viewer) = self.viewer.as_ref().filter(|_| resp.changed()) {
-                                        viewer.set_audio_volume(self.audio_volume);
-                                    }
-                                }
-
-                                let mm_lbl = match self.input_tracker.mouse_mode {
-                                    MouseMode::Absolute => text!(language, AbsoluteMouse),
-                                    MouseMode::Relative => text!(language, RelativeMouse),
-                                };
-                                if ui
-                                    .add_enabled(!is_watch_only, egui::Button::new(mm_lbl).small())
-                                    .clicked()
-                                {
-                                    self.input_tracker.mouse_mode =
-                                        match self.input_tracker.mouse_mode {
-                                            MouseMode::Absolute => MouseMode::Relative,
-                                            MouseMode::Relative => MouseMode::Absolute,
-                                        };
-                                }
-
-                                if ui
-                                    .small_button(if self.video_fit_window {
-                                        text!(language, FitWindow)
-                                    } else {
-                                        text!(language, ActualPixels)
-                                    })
-                                    .clicked()
-                                {
-                                    self.video_fit_window = !self.video_fit_window;
-                                }
-
-                                if ui
-                                    .add_enabled(
-                                        !is_watch_only,
-                                        egui::Button::new(text!(language, SendFiles)).small(),
+                            let audio_tip = if !stats.allow_audio {
+                                text!(language, RemoteAudioUnavailable)
+                            } else if self.audio_muted {
+                                text!(language, EnableRemoteAudio)
+                            } else {
+                                text!(language, DisableRemoteAudio)
+                            };
+                            let audio_icon = if stats.allow_audio && !self.audio_muted {
+                                Icon::VolumeOn
+                            } else {
+                                Icon::VolumeOff
+                            };
+                            let audio = ui
+                                .add_enabled_ui(stats.allow_audio, |ui| {
+                                    session_icon(
+                                        ui,
+                                        palette,
+                                        audio_icon,
+                                        audio_tip,
+                                        !self.audio_muted,
                                     )
-                                    .clicked()
-                                {
-                                    if let Some(path) = pick_file_to_send() {
-                                        self.transfer_dismissed_id = 0;
-                                        cmd_queue.push(ViewerCmd::SendFile(path));
-                                    }
+                                })
+                                .inner;
+                            if audio.clicked() {
+                                self.audio_muted = !self.audio_muted;
+                                if let Some(viewer) = &self.viewer {
+                                    viewer.set_audio_enabled(!self.audio_muted);
                                 }
+                            }
 
-                                if ui.small_button(text!(language, RefreshVideo)).clicked() {
-                                    cmd_queue.push(ViewerCmd::RequestKeyframe);
-                                }
-                            });
+                            let layout_hint = format!(
+                                "{} · {}",
+                                text!(language, DisplayLayout),
+                                format_monitor_short_label(
+                                    language,
+                                    stats.active_monitor,
+                                    &stats.monitors
+                                )
+                            );
+                            if session_icon(
+                                ui,
+                                palette,
+                                Icon::Monitor,
+                                &layout_hint,
+                                self.monitor_popover_open,
+                            )
+                            .clicked()
+                            {
+                                self.monitor_popover_open = !self.monitor_popover_open;
+                                self.session_options_open = false;
+                            }
 
-                            if !is_watch_only {
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    for (label, kind) in [
-                                        ("Esc", ShortcutKind::Escape),
-                                        ("Alt+Tab", ShortcutKind::AltTab),
-                                        ("Win+D", ShortcutKind::WinD),
-                                        (text!(language, TaskManager), ShortcutKind::CtrlShiftEsc),
-                                        (text!(language, FileExplorer), ShortcutKind::FileExplorer),
-                                        (text!(language, LockScreen), ShortcutKind::LockScreen),
-                                    ] {
-                                        if ui.small_button(label).clicked() {
-                                            cmd_queue.push(ViewerCmd::SendInput(
-                                                InputEvent::Shortcut(kind),
-                                            ));
-                                        }
-                                    }
-                                    if ui.small_button(text!(language, SendClipboard)).clicked() {
-                                        if let Ok(text) = clipboard_get_text() {
-                                            cmd_queue.push(ViewerCmd::SendClipboard(text));
-                                        }
-                                    }
-                                });
+                            let mode_label = if watch_only {
+                                text!(language, ViewingMode)
+                            } else {
+                                text!(language, ControllingMode)
+                            };
+                            let mode_hint = if !stats.allow_control {
+                                text!(language, RemoteControlUnavailable)
+                            } else if watch_only {
+                                text!(language, ViewingModeHint)
+                            } else {
+                                text!(language, ControllingModeHint)
+                            };
+                            let mode_icon = if watch_only { Icon::Eye } else { Icon::Mouse };
+                            let mode = ui
+                                .add_enabled_ui(stats.allow_control, |ui| {
+                                    let response = icon_pill_button(
+                                        ui,
+                                        palette,
+                                        mode_icon,
+                                        mode_label,
+                                        !watch_only,
+                                    );
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Button,
+                                            ui.is_enabled(),
+                                            mode_label,
+                                        )
+                                    });
+                                    response
+                                        .on_hover_text(mode_hint)
+                                        .on_disabled_hover_text(mode_hint)
+                                })
+                                .inner;
+                            if mode.clicked() {
+                                self.toggle_view_only_mode(commands);
                             }
                         }
+
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            if let Some(attempt) = reconnect_attempt {
+                                ui.add(egui::Spinner::new().size(14.0).color(palette.warning));
+                                ui.label(
+                                    RichText::new(text!(language, Reconnecting))
+                                        .size(12.0)
+                                        .color(palette.warning_text),
+                                )
+                                .on_hover_text(text!(
+                                    language,
+                                    AutoReconnect,
+                                    attempt = attempt
+                                ));
+                            } else if wide && has_tabs {
+                                let tab_width = (ui.available_width() - 125.0).clamp(160.0, 420.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(tab_width, 28.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.set_max_width(tab_width);
+                                        self.render_viewer_monitor_tabs(ui, stats, commands);
+                                    },
+                                );
+                                render_session_identity(ui, palette, language, stats);
+                            } else {
+                                render_session_identity(ui, palette, language, stats);
+                            }
+                        });
+                    },
+                );
+
+                if has_tabs && (!wide || !interactive) {
+                    ui.add_enabled_ui(interactive, |ui| {
+                        self.render_viewer_monitor_tabs(ui, stats, commands)
                     });
+                }
+                if self.session_options_open && interactive {
+                    inset_plate(palette)
+                        .inner_margin(Margin::symmetric(12.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            self.render_session_options(ui, stats, palette, watch_only, commands);
+                        });
+                }
             });
 
-        if self.monitor_popover_open {
+        if interactive && self.monitor_popover_open && !self.close_confirm_open {
             self.render_monitor_topology_popover(
                 ctx,
                 stats,
-                cmd_queue,
-                pill_resp.response.rect.bottom(),
+                commands,
+                header.response.rect.bottom(),
             );
+        }
+    }
+
+    fn render_viewer_monitor_tabs(
+        &self,
+        ui: &mut egui::Ui,
+        stats: &ViewerStats,
+        commands: &mut Vec<ViewerCmd>,
+    ) {
+        let language = self.config.language;
+        let palette = Palette::for_mode(true);
+        egui::ScrollArea::horizontal()
+            .id_salt("viewer_monitor_pages")
+            .max_height(28.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = 28.0;
+                ui.horizontal(|ui| {
+                    let mut tab = |index, label: &str, hint: &str| {
+                        let selected = stats.active_monitor == index;
+                        let response =
+                            egui::Button::new(RichText::new(label).size(12.0).color(if selected {
+                                palette.accent_text
+                            } else {
+                                palette.text_secondary
+                            }))
+                            .selected(selected)
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(65.0, 28.0));
+                        if ui.add(response).on_hover_text(hint).clicked() && !selected {
+                            commands.push(ViewerCmd::SwitchMonitor(index));
+                        }
+                    };
+                    tab(
+                        ALL_MONITORS_INDEX,
+                        text!(language, AllDisplays),
+                        text!(language, AllDisplaysWide),
+                    );
+                    for monitor in &stats.monitors {
+                        let label = if monitor.is_primary {
+                            text!(language, PrimaryDisplay, monitor.index + 1)
+                        } else {
+                            text!(language, DisplayTab, monitor.index + 1)
+                        };
+                        let hint =
+                            format!("{} · {}×{}", monitor.name, monitor.width, monitor.height);
+                        tab(monitor.index, &label, &hint);
+                    }
+                });
+            });
+    }
+
+    fn render_session_options(
+        &mut self,
+        ui: &mut egui::Ui,
+        stats: &ViewerStats,
+        palette: Palette,
+        watch_only: bool,
+        commands: &mut Vec<ViewerCmd>,
+    ) {
+        let language = self.config.language;
+        ui.label(
+            RichText::new(text!(
+                language,
+                StreamDetails,
+                stats.host_name,
+                language.transport(stats.transport),
+                if stats.encoder_hardware {
+                    text!(language, HardwareEncoder)
+                } else {
+                    text!(language, SoftwareEncoder)
+                },
+                stats.bitrate_mbps,
+                stats.decode_ms,
+                stats.loss_percent
+            ))
+            .color(palette.viewer_text_muted)
+            .size(11.5),
+        );
+
+        ui.add_space(3.0);
+        session_section_label(ui, palette, text!(language, SessionDisplayTools));
+        ui.horizontal_wrapped(|ui| {
+            let mouse_mode = match self.input_tracker.mouse_mode {
+                MouseMode::Absolute => text!(language, AbsoluteMouse),
+                MouseMode::Relative => text!(language, RelativeMouse),
+            };
+            if ui
+                .add_enabled_ui(!watch_only, |ui| {
+                    secondary_button(ui, palette, mouse_mode, 26.0)
+                })
+                .inner
+                .clicked()
+            {
+                self.input_tracker.mouse_mode = match self.input_tracker.mouse_mode {
+                    MouseMode::Absolute => MouseMode::Relative,
+                    MouseMode::Relative => MouseMode::Absolute,
+                };
+            }
+            if secondary_button(
+                ui,
+                palette,
+                if self.video_fit_window {
+                    text!(language, FitWindow)
+                } else {
+                    text!(language, ActualPixels)
+                },
+                26.0,
+            )
+            .clicked()
+            {
+                self.video_fit_window = !self.video_fit_window;
+            }
+            if secondary_button(ui, palette, text!(language, RefreshVideo), 26.0).clicked() {
+                commands.push(ViewerCmd::RequestKeyframe);
+            }
+            if stats.allow_audio {
+                draw_icon(ui, Icon::VolumeOn, 14.0, palette.text_secondary);
+                let slider =
+                    ui.add(egui::Slider::new(&mut self.audio_volume, 0.0..=1.5).show_value(false));
+                if let Some(viewer) = self.viewer.as_ref().filter(|_| slider.changed()) {
+                    viewer.set_audio_volume(self.audio_volume);
+                }
+            }
+        });
+
+        if !watch_only {
+            ui.add_space(3.0);
+            session_section_label(ui, palette, text!(language, SessionRemoteActions));
+            ui.horizontal_wrapped(|ui| {
+                for (label, kind) in [
+                    ("Esc", ShortcutKind::Escape),
+                    ("Alt+Tab", ShortcutKind::AltTab),
+                    ("Win+D", ShortcutKind::WinD),
+                    (text!(language, TaskManager), ShortcutKind::CtrlShiftEsc),
+                    (text!(language, FileExplorer), ShortcutKind::FileExplorer),
+                    (text!(language, LockScreen), ShortcutKind::LockScreen),
+                ] {
+                    if secondary_button(ui, palette, label, 26.0).clicked() {
+                        commands.push(ViewerCmd::SendInput(InputEvent::Shortcut(kind)));
+                    }
+                }
+                if secondary_button(ui, palette, text!(language, SendClipboard), 26.0).clicked() {
+                    if let Ok(text) = clipboard_get_text() {
+                        commands.push(ViewerCmd::SendClipboard(text));
+                    }
+                }
+                if secondary_button(ui, palette, text!(language, SendFiles), 26.0).clicked() {
+                    if let Some(path) = pick_file_to_send() {
+                        commands.push(ViewerCmd::SendFile(path));
+                    }
+                }
+            });
+        }
+
+        if let Some(progress) = &self.latest_transfer {
+            match &progress.status {
+                TransferStatus::Transferring => {
+                    ui.add_space(4.0);
+                    let fraction = if progress.total_bytes == 0 {
+                        0.0
+                    } else {
+                        (progress.transferred_bytes as f32 / progress.total_bytes as f32)
+                            .clamp(0.0, 1.0)
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .text(truncate_str(&progress.file_name, 28))
+                            .desired_height(14.0)
+                            .desired_width(ui.available_width().min(300.0))
+                            .fill(palette.accent),
+                    );
+                }
+                TransferStatus::Failed(message) => {
+                    ui.add_space(4.0);
+                    connection_error(ui, palette, &peer_notice(language, message));
+                }
+                TransferStatus::Completed(_) | TransferStatus::Cancelled => {}
+            }
         }
     }
 
@@ -932,7 +694,7 @@ impl RmtDeskApp {
         ctx: &egui::Context,
         stats: &ViewerStats,
         cmd_queue: &mut Vec<ViewerCmd>,
-        pill_bottom: f32,
+        header_bottom: f32,
     ) {
         let language = self.config.language;
         let dp = Palette::for_mode(true);
@@ -940,7 +702,7 @@ impl RmtDeskApp {
         let pop_w = (ctx.screen_rect().width() - 36.0).clamp(280.0, 360.0);
 
         egui::Area::new(egui::Id::new("monitor_topology_popover"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, pill_bottom + 8.0))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, header_bottom + 6.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 ui.set_style(ctx.style_of(egui::Theme::Dark));
@@ -965,7 +727,11 @@ impl RmtDeskApp {
                                 if icon_close_button(ui, dp, text!(language, Close)).clicked() {
                                     close_popover = true;
                                 }
-                                if ui.small_button(text!(language, Refresh)).clicked() {
+                                if ui
+                                    .small_button(text!(language, RefreshDisplays))
+                                    .on_hover_text(text!(language, RefreshDisplaysHint))
+                                    .clicked()
+                                {
                                     cmd_queue.push(ViewerCmd::RefreshMonitors);
                                 }
                             });
@@ -1105,6 +871,50 @@ impl RmtDeskApp {
             self.monitor_popover_open = false;
         }
     }
+}
+
+fn session_icon(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    icon: Icon,
+    hint: &str,
+    active: bool,
+) -> egui::Response {
+    let response = icon_pill_button(ui, palette, icon, "", active);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), hint));
+    response.on_hover_text(hint).on_disabled_hover_text(hint)
+}
+
+fn render_session_identity(ui: &mut egui::Ui, p: Palette, language: Language, stats: &ViewerStats) {
+    let width = ui.available_width();
+    if width < 18.0 {
+        return;
+    }
+    let response = ui.horizontal(|ui| {
+        draw_icon(ui, Icon::Remote, 15.0, p.text_secondary);
+        if width >= 123.0 {
+            ui.label(
+                RichText::new(stats.target_id.to_grouped())
+                    .monospace()
+                    .size(12.0)
+                    .color(p.text_secondary),
+            );
+        }
+    });
+    response.response.on_hover_ui(|ui| {
+        ui.label(format!(
+            "{} · {}",
+            stats.host_name,
+            language.transport(stats.transport)
+        ));
+        if stats.width > 0 && stats.height > 0 {
+            ui.label(format!(
+                "{}×{} · {:.0} FPS · {} ms",
+                stats.width, stats.height, stats.fps, stats.rtt_ms
+            ));
+        }
+    });
 }
 
 pub(super) fn spawn_viewer_wakeup_bridge(

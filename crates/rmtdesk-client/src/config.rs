@@ -44,6 +44,8 @@ pub struct AppConfig {
     pub embedded_server_enabled: bool,
     #[serde(default = "default_port")]
     pub embedded_server_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    embedded_server_token: Option<String>,
     #[serde(default)]
     pub transport_pref: TransportPreference,
     #[serde(default)]
@@ -62,8 +64,6 @@ pub struct AppConfig {
     pub autostart_enabled: bool,
     #[serde(default)]
     pub prevent_sleep: bool,
-    #[serde(default = "default_true")]
-    pub clipboard_invite_detect: bool,
     #[serde(default = "default_true")]
     pub allow_remote_assist: bool,
     #[serde(default, alias = "remote_auth_mode")]
@@ -122,11 +122,15 @@ fn default_win_h() -> f32 {
 
 impl Default for AppConfig {
     fn default() -> Self {
+        let cloud = option_env!("RMTDESK_DEFAULT_CLOUD_SERVER")
+            .and_then(rmtdesk_net::cloud::normalize_cloud_address);
+        let embedded_server_enabled = cloud.is_none();
         Self {
-            server_addr: format!("127.0.0.1:{DEFAULT_SERVER_PORT}"),
+            server_addr: cloud.unwrap_or_else(|| format!("127.0.0.1:{DEFAULT_SERVER_PORT}")),
             server_token: String::new(),
-            embedded_server_enabled: true,
+            embedded_server_enabled,
             embedded_server_port: DEFAULT_SERVER_PORT,
+            embedded_server_token: None,
             transport_pref: TransportPreference::AutoDirectFirst,
             proxy_mode: ProxyMode::Direct,
             cross_os_shortcut_swap: true,
@@ -136,7 +140,6 @@ impl Default for AppConfig {
             close_to_tray: true,
             autostart_enabled: false,
             prevent_sleep: false,
-            clipboard_invite_detect: true,
             allow_remote_assist: true,
             connect_auth_mode: ConnectAuthMode::CodeOnly,
             code_verification_kind: CodeVerificationKind::Both,
@@ -159,6 +162,32 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    fn embedded_server_address(&self) -> String {
+        format!("127.0.0.1:{}", self.embedded_server_port)
+    }
+
+    pub fn uses_embedded_server(&self) -> bool {
+        self.embedded_server_enabled && self.server_addr == self.embedded_server_address()
+    }
+
+    pub fn use_embedded_server(&mut self) {
+        if !self.uses_embedded_server() {
+            self.server_token = self.embedded_server_token.take().unwrap_or_default();
+        }
+        self.embedded_server_enabled = true;
+        self.server_addr = self.embedded_server_address();
+    }
+
+    pub fn use_shared_server(&mut self, address: String, token: String) {
+        if self.uses_embedded_server() {
+            self.embedded_server_token = (!self.server_token.is_empty())
+                .then(|| std::mem::take(&mut self.server_token));
+        }
+        self.embedded_server_enabled = false;
+        self.server_addr = address;
+        self.server_token = token;
+    }
+
     pub fn clamped_window_size(&self) -> [f32; 2] {
         let w = if self.window_width.is_finite() {
             self.window_width.clamp(460.0, 3840.0)
@@ -426,6 +455,24 @@ mod tests {
         assert_eq!(saved.language, Language::English);
         assert_eq!(saved.proxy_mode, ProxyMode::System);
         assert!(!saved.dark_mode);
+    }
+
+    #[test]
+    fn shared_service_selection_preserves_local_credentials_separately() {
+        let data = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.use_embedded_server();
+        config.server_token = "local-test-token".into();
+        config.use_shared_server("server.example.test:21116".into(), "shared-test-token".into());
+        config.try_save(data.path()).unwrap();
+
+        let mut restored = AppConfig::load(data.path());
+        assert!(!restored.uses_embedded_server());
+        assert_eq!(restored.server_addr, "server.example.test:21116");
+        assert_eq!(restored.server_token, "shared-test-token");
+        restored.use_embedded_server();
+        assert!(restored.uses_embedded_server());
+        assert_eq!(restored.server_token, "local-test-token");
     }
 
     #[test]

@@ -165,6 +165,7 @@ pub struct NetworkFeedback {
     pub rtt_ms: u32,
     pub loss_permille: u16, // 0..1000 (e.g. 25 = 2.5% packet loss)
     pub recv_fps: f32,
+    /// Time from entering the receiver's decode queue to producing the frame, or zero if unsampled.
     pub decode_ms: f32,
 }
 
@@ -367,7 +368,8 @@ mod tests {
         assert_eq!(parsed_id, host.device_id());
         assert_eq!(parsed_code, code);
 
-        assert_eq!(mgr.verify_and_consume("00000000"), Err(InviteError::WrongCode));
+        let incorrect = if code == "00000000" { "00000001" } else { "00000000" };
+        assert_eq!(mgr.verify_and_consume(incorrect), Err(InviteError::WrongCode));
         assert_eq!(
             mgr.verify_and_consume(&code),
             Ok(AuthGrantKind::OneTimeCode { auto_accept: true })
@@ -436,40 +438,43 @@ mod tests {
     fn reconnect_token_enforces_disable_policy_and_token_scoping() {
         use crate::invite::ReconnectGrant;
         let mut mgr = InviteManager::new();
-        let tok1 = mgr.issue_reconnect_token(ReconnectGrant {
+        let peer = DeviceIdentity::generate().device_id();
+        let other = DeviceIdentity::generate().device_id();
+        let tok1 = mgr.issue_reconnect_token(peer, ReconnectGrant {
             allow_control: true,
             allow_audio: true,
             monitor_index: 0,
         });
-        assert!(mgr.verify_reconnect_token(&tok1).is_some());
+        assert!(mgr.verify_reconnect_token(peer, &tok1).is_some());
+        assert!(mgr.verify_reconnect_token(other, &tok1).is_none());
 
         // Scoped clear with a wrong token must NOT clear tok1
         let wrong_tok = [0xAAu8; 32];
         mgr.clear_reconnect_token_if(&wrong_tok);
-        assert!(mgr.verify_reconnect_token(&tok1).is_some());
+        assert!(mgr.verify_reconnect_token(peer, &tok1).is_some());
 
         // Scoped clear with tok1 clears it
         mgr.clear_reconnect_token_if(&tok1);
-        assert!(mgr.verify_reconnect_token(&tok1).is_none());
+        assert!(mgr.verify_reconnect_token(peer, &tok1).is_none());
 
         // Disabling remote assist revokes active reconnect token
-        let tok2 = mgr.issue_reconnect_token(ReconnectGrant {
+        let tok2 = mgr.issue_reconnect_token(peer, ReconnectGrant {
             allow_control: false,
             allow_audio: false,
             monitor_index: 0,
         });
         mgr.set_allow_remote_assist(false);
-        assert!(mgr.verify_reconnect_token(&tok2).is_none());
+        assert!(mgr.verify_reconnect_token(peer, &tok2).is_none());
         mgr.set_allow_remote_assist(true);
-        assert!(mgr.verify_reconnect_token(&tok2).is_none());
+        assert!(mgr.verify_reconnect_token(peer, &tok2).is_none());
 
         // Switching to ManualConfirmOnly revokes active reconnect token
-        let tok3 = mgr.issue_reconnect_token(ReconnectGrant {
+        let tok3 = mgr.issue_reconnect_token(peer, ReconnectGrant {
             allow_control: true,
             allow_audio: false,
             monitor_index: 0,
         });
         mgr.set_auth_policy(ConnectAuthMode::ManualConfirmOnly, CodeVerificationKind::Both);
-        assert!(mgr.verify_reconnect_token(&tok3).is_none());
+        assert!(mgr.verify_reconnect_token(peer, &tok3).is_none());
     }
 }

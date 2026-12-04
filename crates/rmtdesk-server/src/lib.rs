@@ -20,6 +20,9 @@ use rmtdesk_proto::signaling::{
     ServerToClient, SignalingErrorCode, UdpProbePacket,
 };
 
+pub mod cloud;
+mod cloud_config;
+
 const MAX_SIGNALING_MSG: usize = 256 * 1024;
 const RELAY_WAIT_TIMEOUT: Duration = Duration::from_secs(25);
 const UDP_RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -187,10 +190,17 @@ pub async fn write_signal_msg<W: AsyncWriteExt + Unpin, T: serde::Serialize>(
 pub async fn read_signal_msg<R: AsyncReadExt + Unpin, T: serde::de::DeserializeOwned>(
     reader: &mut R,
 ) -> std::io::Result<T> {
+    read_signal_msg_limited(reader, MAX_SIGNALING_MSG).await
+}
+
+async fn read_signal_msg_limited<R: AsyncReadExt + Unpin, T: serde::de::DeserializeOwned>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<T> {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_SIGNALING_MSG {
+    if len == 0 || len > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("invalid signaling frame length: {len}"),
@@ -198,31 +208,27 @@ pub async fn read_signal_msg<R: AsyncReadExt + Unpin, T: serde::de::DeserializeO
     }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await?;
-    rmtdesk_proto::deserialize_bounded(&buf, MAX_SIGNALING_MSG)
+    rmtdesk_proto::deserialize_bounded(&buf, limit)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-struct TrackedTcpStream<'a> {
-    inner: &'a mut TcpStream,
+struct TrackedTcpStream<'a, S> {
+    inner: &'a mut S,
+    origin: tokio::time::Instant,
     last_activity_ms: &'a AtomicU64,
 }
 
-impl AsyncRead for TrackedTcpStream<'_> {
+impl<S: AsyncRead + Unpin> AsyncRead for TrackedTcpStream<'_, S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let res = Pin::new(&mut *self.inner).poll_read(cx, buf);
-        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
-            self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
-        }
-        res
+        Pin::new(&mut *self.inner).poll_read(cx, buf)
     }
 }
 
-impl AsyncWrite for TrackedTcpStream<'_> {
+impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedTcpStream<'_, S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -230,7 +236,8 @@ impl AsyncWrite for TrackedTcpStream<'_> {
     ) -> Poll<std::io::Result<usize>> {
         let res = Pin::new(&mut *self.inner).poll_write(cx, buf);
         if matches!(res, Poll::Ready(Ok(n)) if n > 0) {
-            self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+            self.last_activity_ms
+                .store(self.origin.elapsed().as_millis() as u64, Ordering::Relaxed);
         }
         res
     }
@@ -242,6 +249,36 @@ impl AsyncWrite for TrackedTcpStream<'_> {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut *self.inner).poll_shutdown(cx)
     }
+}
+
+async fn relay_streams<S: AsyncRead + AsyncWrite + Unpin>(
+    first: &mut S,
+    second: &mut S,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let origin = tokio::time::Instant::now();
+    let last_activity = AtomicU64::new(0);
+    let mut first = TrackedTcpStream { inner: first, origin, last_activity_ms: &last_activity };
+    let mut second = TrackedTcpStream { inner: second, origin, last_activity_ms: &last_activity };
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut first, &mut second) => {}
+        _ = wait_shutdown(&mut shutdown_rx) => {}
+        _ = async {
+            let mut cutoff = origin + TCP_RELAY_IDLE_TIMEOUT;
+            loop {
+                tokio::time::sleep_until(cutoff).await;
+                let last = Duration::from_millis(last_activity.load(Ordering::Relaxed));
+                cutoff = origin + last + TCP_RELAY_IDLE_TIMEOUT;
+                if cutoff <= tokio::time::Instant::now() {
+                    break;
+                }
+            }
+        } => {}
+    }
+}
+
+async fn wait_shutdown(receiver: &mut watch::Receiver<bool>) {
+    let _ = receiver.wait_for(|&stop| stop).await;
 }
 
 pub async fn start_server(config: ServerConfig) -> std::io::Result<RunningServer> {
@@ -528,32 +565,7 @@ async fn handle_tcp_relay_bind(
             return;
         }
         debug!(session_id, "splicing encrypted TCP relay bridge");
-        let last_activity = AtomicU64::new(now_ms());
-        let mut s1 = TrackedTcpStream {
-            inner: &mut stream,
-            last_activity_ms: &last_activity,
-        };
-        let mut s2 = TrackedTcpStream {
-            inner: &mut partner_stream,
-            last_activity_ms: &last_activity,
-        };
-        let mut shutdown_rx = state.shutdown_tx.subscribe();
-        let mut idle_check = tokio::time::interval(Duration::from_secs(15));
-        idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        tokio::select! {
-            _ = tokio::io::copy_bidirectional(&mut s1, &mut s2) => {}
-            _ = shutdown_rx.changed() => {}
-            _ = async {
-                loop {
-                    idle_check.tick().await;
-                    let last = last_activity.load(Ordering::Relaxed);
-                    if now_ms().saturating_sub(last) >= TCP_RELAY_IDLE_TIMEOUT.as_millis() as u64 {
-                        break;
-                    }
-                }
-            } => {}
-        }
+        relay_streams(&mut stream, &mut partner_stream, state.shutdown_tx.subscribe()).await;
         debug!(session_id, "TCP relay bridge closed");
     }
 }

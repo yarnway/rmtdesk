@@ -13,6 +13,7 @@ pub const INVITE_TTL: Duration = Duration::from_secs(300); // 5 minutes
 pub const RECONNECT_TOKEN_TTL: Duration = Duration::from_secs(60);
 pub const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 pub const RATE_LIMIT_MAX_FAILURES: usize = 5;
+const CLOUD_MAX_FAILURES: usize = 20;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum InviteError {
@@ -128,6 +129,7 @@ pub struct ReconnectGrant {
 
 struct StoredReconnectToken {
     token: [u8; 32],
+    peer: DeviceId,
     grant: ReconnectGrant,
     expires_at: Instant,
 }
@@ -187,7 +189,8 @@ pub fn parse_invite_text(text: &str) -> Option<(DeviceId, String)> {
         .trim();
     let (id_part, code) = rest.rsplit_once(char::is_whitespace)?;
     let code_chars = code.chars().count();
-    if !(6..=32).contains(&code_chars) || code.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if !(6..=32).contains(&code_chars) || code.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return None;
     }
     let id = DeviceId::parse_flexible(id_part).ok()?;
@@ -208,7 +211,7 @@ pub struct InviteManager {
     active: Option<Invitation>,
     permanent_code: Option<String>,
     reconnect_token: Option<StoredReconnectToken>,
-    failures: Vec<Instant>,
+    failures: Vec<(Option<DeviceId>, Instant)>,
 }
 
 impl Default for InviteManager {
@@ -242,11 +245,11 @@ impl InviteManager {
     }
 
     pub fn set_auth_policy(&mut self, mode: ConnectAuthMode, code_kind: CodeVerificationKind) {
-        self.auth_mode = mode;
-        self.code_kind = code_kind;
-        if mode == ConnectAuthMode::ManualConfirmOnly {
+        if self.auth_mode != mode || self.code_kind != code_kind {
             self.reconnect_token = None;
         }
+        self.auth_mode = mode;
+        self.code_kind = code_kind;
     }
 
     pub fn auth_mode(&self) -> ConnectAuthMode {
@@ -266,11 +269,12 @@ impl InviteManager {
         self.active = None;
     }
 
-    pub fn issue_reconnect_token(&mut self, grant: ReconnectGrant) -> [u8; 32] {
+    pub fn issue_reconnect_token(&mut self, peer: DeviceId, grant: ReconnectGrant) -> [u8; 32] {
         let mut token = [0u8; 32];
         OsRng.fill_bytes(&mut token);
         self.reconnect_token = Some(StoredReconnectToken {
             token,
+            peer,
             grant,
             expires_at: Instant::now() + RECONNECT_TOKEN_TTL,
         });
@@ -317,29 +321,24 @@ impl InviteManager {
         }
     }
 
-    pub fn verify_reconnect_token(&mut self, submitted: &[u8; 32]) -> Option<ReconnectGrant> {
+    pub fn verify_reconnect_token(
+        &mut self,
+        peer: DeviceId,
+        submitted: &[u8; 32],
+    ) -> Option<ReconnectGrant> {
         if !self.allow_remote_assist {
             return None;
         }
-        self.prune_failures();
-        if self.failures.len() >= RATE_LIMIT_MAX_FAILURES {
-            return None;
-        }
-        let stored = self.reconnect_token.as_ref()?;
+        let stored = self.reconnect_token.as_mut()?;
         if Instant::now() >= stored.expires_at {
             self.reconnect_token = None;
             return None;
         }
-        if bool::from(stored.token.ct_eq(submitted)) {
-            let grant = stored.grant.clone();
-            if let Some(ref mut rt) = self.reconnect_token {
-                rt.expires_at = Instant::now() + RECONNECT_TOKEN_TTL;
-            }
-            Some(grant)
-        } else {
-            self.failures.push(Instant::now());
-            None
+        if stored.peer != peer || !bool::from(stored.token.ct_eq(submitted)) {
+            return None;
         }
+        stored.expires_at = Instant::now() + RECONNECT_TOKEN_TTL;
+        Some(stored.grant.clone())
     }
 
     pub fn active(&mut self) -> Option<&Invitation> {
@@ -351,7 +350,7 @@ impl InviteManager {
 
     /// Sets or clears the user-defined permanent verification code (6..=32 chars).
     pub fn set_permanent_code(&mut self, code: Option<String>) {
-        self.permanent_code = code.and_then(|p| {
+        let code = code.and_then(|p| {
             let trimmed = p.trim().to_string();
             let char_count = trimmed.chars().count();
             if (6..=32).contains(&char_count)
@@ -362,6 +361,10 @@ impl InviteManager {
                 None
             }
         });
+        if self.permanent_code != code {
+            self.reconnect_token = None;
+            self.permanent_code = code;
+        }
     }
 
     pub fn permanent_code(&self) -> Option<&str> {
@@ -371,22 +374,46 @@ impl InviteManager {
     fn prune_failures(&mut self) {
         let now = Instant::now();
         self.failures
-            .retain(|t| now.saturating_duration_since(*t) < RATE_LIMIT_WINDOW);
+            .retain(|(_, t)| now.saturating_duration_since(*t) < RATE_LIMIT_WINDOW);
     }
 
     /// Constant-time authentication enforcing `allow_remote_assist`, `auth_mode`, and `code_kind`.
-    pub fn verify_and_consume(&mut self, submitted_code: &str) -> Result<AuthGrantKind, InviteError> {
+    pub fn verify_and_consume(
+        &mut self,
+        submitted_code: &str,
+    ) -> Result<AuthGrantKind, InviteError> {
+        self.verify_and_consume_from(submitted_code, None)
+    }
+
+    /// Supply a device ID only when the cloud signaling service proved ownership of its key.
+    pub fn verify_and_consume_from(
+        &mut self,
+        submitted_code: &str,
+        verified_cloud_peer: Option<DeviceId>,
+    ) -> Result<AuthGrantKind, InviteError> {
         if !self.allow_remote_assist {
             return Err(InviteError::RemoteAssistDisabled);
         }
 
-        self.prune_failures();
-        if self.failures.len() >= RATE_LIMIT_MAX_FAILURES {
-            return Err(InviteError::RateLimited);
-        }
-
         if self.auth_mode == ConnectAuthMode::ManualConfirmOnly {
             return Ok(AuthGrantKind::ManualConfirmOnly);
+        }
+
+        self.prune_failures();
+        let peer_failures = self
+            .failures
+            .iter()
+            .filter(|(peer, _)| *peer == verified_cloud_peer)
+            .count();
+        let cloud_rate_limited = verified_cloud_peer.is_some()
+            && self
+                .failures
+                .iter()
+                .filter(|(peer, _)| peer.is_some())
+                .count()
+                >= CLOUD_MAX_FAILURES;
+        if peer_failures >= RATE_LIMIT_MAX_FAILURES || cloud_rate_limited {
+            return Err(InviteError::RateLimited);
         }
 
         let auto_accept = self.auth_mode == ConnectAuthMode::CodeOnly;
@@ -420,9 +447,9 @@ impl InviteManager {
             }
         }
 
-        self.failures.push(Instant::now());
-        let no_available_secret =
-            (!check_temp || self.active.is_none()) && (!check_perm || self.permanent_code.is_none());
+        self.failures.push((verified_cloud_peer, Instant::now()));
+        let no_available_secret = (!check_temp || self.active.is_none())
+            && (!check_perm || self.permanent_code.is_none());
         if no_available_secret {
             if had_expired {
                 Err(InviteError::Expired)
@@ -432,5 +459,59 @@ impl InviteManager {
         } else {
             Err(InviteError::WrongCode)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_pin_failures_are_scoped_and_do_not_block_reconnect() {
+        let mut invites = InviteManager::new();
+        let viewer = DeviceId(100_000_001);
+        let other = DeviceId(100_000_002);
+        invites.set_permanent_code(Some("correct-code".into()));
+        let token = invites.issue_reconnect_token(
+            viewer,
+            ReconnectGrant {
+                allow_control: true,
+                allow_audio: false,
+                monitor_index: 0,
+            },
+        );
+
+        for _ in 0..RATE_LIMIT_MAX_FAILURES {
+            assert_eq!(
+                invites.verify_and_consume_from("incorrect", Some(viewer)),
+                Err(InviteError::WrongCode)
+            );
+        }
+        assert_eq!(
+            invites.verify_and_consume_from("correct-code", Some(viewer)),
+            Err(InviteError::RateLimited)
+        );
+        assert!(invites
+            .verify_and_consume_from("correct-code", Some(other))
+            .is_ok());
+        assert!(invites.verify_reconnect_token(other, &token).is_none());
+        assert!(invites.verify_reconnect_token(viewer, &token).is_some());
+
+        let additional_viewers = (0..3).map(|offset| DeviceId(100_001_000 + offset));
+        for device in additional_viewers {
+            for _ in 0..RATE_LIMIT_MAX_FAILURES {
+                assert_eq!(
+                    invites.verify_and_consume_from("incorrect", Some(device)),
+                    Err(InviteError::WrongCode)
+                );
+            }
+        }
+        assert_eq!(
+            invites.verify_and_consume_from("correct-code", Some(other)),
+            Err(InviteError::RateLimited)
+        );
+        assert!(invites.verify_and_consume("correct-code").is_ok());
+        invites.set_permanent_code(Some("new-code".into()));
+        assert!(invites.verify_reconnect_token(viewer, &token).is_none());
     }
 }

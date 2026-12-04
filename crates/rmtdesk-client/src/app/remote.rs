@@ -1,7 +1,44 @@
+use super::session_ui::{
+    connection_error, pending_connection_row, session_card, session_heading, session_modal,
+    session_section_label,
+};
 use super::*;
+use rmtdesk_proto::invite::parse_invite_text;
+
+fn sharing_display_picker(
+    ui: &mut egui::Ui,
+    language: Language,
+    mut current: u32,
+    monitors: &[MonitorInfo],
+) -> u32 {
+    let label = format_monitor_short_label(language, current, monitors);
+    egui::ComboBox::from_id_salt("sharing_display")
+        .selected_text(label)
+        .width(90.0)
+        .show_ui(ui, |ui| {
+            for monitor in monitors {
+                ui.selectable_value(
+                    &mut current,
+                    monitor.index,
+                    format_monitor_long_label(language, monitor.index, monitors),
+                );
+            }
+            if monitors.len() > 1 {
+                ui.selectable_value(
+                    &mut current,
+                    ALL_MONITORS_INDEX,
+                    text!(language, AllDisplays),
+                );
+            }
+        });
+    current
+}
 
 impl RmtDeskApp {
     pub(super) fn initiate_connection(&mut self, ctx: &egui::Context) {
+        if self.viewer.is_some() {
+            return;
+        }
         let language = self.config.language;
         self.connection_form.error = None;
         let target_id = match self.connection_form.normalize_id() {
@@ -63,22 +100,19 @@ impl RmtDeskApp {
         }
         self.viewer = Some(handle);
         self.viewer_active_flag.store(true, Ordering::SeqCst);
-        self.viewer_phase = Some(ViewerPhase::Connecting(
-            text!(language, ConnectingToDevice).into(),
-        ));
+        self.viewer_phase = Some(ViewerPhase::Connecting(ViewerConnectStage::Locating));
         self.connection_form.clear_code();
-        self.detected_clip_invite = None;
         self.notice = None;
     }
 
     pub(super) fn save_custom_code_action(&mut self) {
         let trimmed = self.permanent_code_input.trim().to_string();
         if !crate::config::is_valid_code(&trimmed) {
-            self.show_notice(text!(self.config.language, CustomCodeLength), true);
+            self.show_error(text!(self.config.language, CustomCodeLength));
             return;
         }
         if self.config.set_permanent_code(Some(&trimmed)).is_err() {
-            self.show_notice(text!(self.config.language, CustomCodeSaveFailed), true);
+            self.show_error(text!(self.config.language, CustomCodeSaveFailed));
             return;
         }
         self.persist_config();
@@ -200,9 +234,8 @@ impl RmtDeskApp {
                     if show_copy_invite
                         && icon_pill_button(ui, p, Icon::Copy, text!(language, Invite), false)
                             .clicked()
-                        && clipboard_set_text(&format_invite_text(&my_id, code)).is_ok()
                     {
-                        self.show_notice(text!(language, Copied), false);
+                        let _ = clipboard_set_text(&format_invite_text(&my_id, code));
                     }
                 });
             } else {
@@ -223,272 +256,203 @@ impl RmtDeskApp {
         });
     }
 
-    pub(super) fn render_remote_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: Palette) {
+    pub(super) fn render_host_consent(&mut self, ctx: &egui::Context, p: Palette) {
+        let Some(mut pending) = self.pending_consent.take() else {
+            return;
+        };
+        if pending.req.decision_tx.is_closed() {
+            return;
+        }
         let language = self.config.language;
-        // 0. Smart Clipboard Invite Detection Strip
-        if let Some((clip_id, clip_code)) = self.detected_clip_invite.clone() {
-            let mut dismiss_clip = false;
-            let mut fill_and_connect = false;
-            Frame::none()
-                .fill(p.accent_soft_bg)
-                .stroke(Stroke::new(1.0_f32, p.accent))
-                .rounding(Rounding::same(12.0))
-                .inner_margin(Margin::symmetric(16.0, 10.0))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        draw_icon(ui, Icon::Paste, 15.0, p.accent_text);
-                        ui.label(
-                            RichText::new(text!(language, ClipboardInvite, clip_id.to_grouped()))
-                                .size(13.0)
-                                .strong()
-                                .color(p.accent_text),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon_close_button(ui, p, text!(language, Close)).clicked() {
-                                dismiss_clip = true;
-                            }
-                            if secondary_button(ui, p, text!(language, FillOnly), 26.0).clicked() {
-                                self.connection_form.set_invite(clip_id, clip_code.clone());
-                                dismiss_clip = true;
-                            }
-                            if primary_button(
-                                ui,
-                                p,
-                                Some(Icon::ArrowRight),
-                                text!(language, FillAndConnect),
-                                Vec2::new(104.0, 26.0),
-                            )
-                            .clicked()
-                            {
-                                self.connection_form.set_invite(clip_id, clip_code.clone());
-                                dismiss_clip = true;
-                                fill_and_connect = true;
-                            }
-                        });
-                    });
+        let mut approve = None;
+        session_modal(ctx, "host_consent", p, |ui| {
+            session_heading(
+                ui,
+                p,
+                Icon::Shield,
+                text!(language, SessionConsentTitle),
+                None,
+            );
+            ui.add_space(8.0);
+            inset_plate(p).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    draw_icon(ui, Icon::Monitor, 15.0, p.accent_text);
+                    ui.label(
+                        RichText::new(pending.req.from_device_id.to_grouped())
+                            .monospace()
+                            .size(16.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(pending.req.peer_os.label())
+                            .size(12.0)
+                            .color(p.text_secondary),
+                    );
                 });
-            if dismiss_clip {
-                self.detected_clip_invite = None;
-            }
-            if fill_and_connect {
-                self.initiate_connection(ctx);
-                return;
-            }
-            ui.add_space(12.0);
-        }
-
-        // 1. Incoming Host Consent Card
-        if let Some(mut pending) = self.pending_consent.take() {
-            let mut decision_out: Option<HostConsentDecision> = None;
-            surface_card(p)
-                .stroke(Stroke::new(1.4_f32, p.accent))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        card_header(
-                            ui,
-                            p,
-                            Icon::Shield,
-                            &text!(
-                                language,
-                                IncomingRequest,
-                                pending.req.from_device_id.to_grouped()
-                            ),
-                            None,
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            status_pill(
-                                ui,
-                                p.accent,
-                                language.transport(pending.req.transport),
-                                p.accent_soft_bg,
-                                p.accent_text,
-                            );
-                        });
-                    });
-                    ui.add_space(10.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut pending.allow_control, text!(language, AllowControl));
-                        ui.add_space(10.0);
-                        ui.checkbox(&mut pending.allow_audio, text!(language, ShareAudio));
-                        ui.add_space(10.0);
-                        let consent_mon_txt = format_monitor_long_label(
-                            language,
-                            pending.selected_monitor,
-                            &pending.req.monitors,
-                        );
-                        egui::ComboBox::from_id_salt("consent_mon_combo")
-                            .selected_text(consent_mon_txt)
-                            .show_ui(ui, |ui| {
-                                for m in &pending.req.monitors {
-                                    ui.selectable_value(
-                                        &mut pending.selected_monitor,
-                                        m.index,
-                                        format_monitor_long_label(
-                                            language,
-                                            m.index,
-                                            &pending.req.monitors,
-                                        ),
-                                    );
-                                }
-                                if pending.req.monitors.len() > 1 {
-                                    ui.selectable_value(
-                                        &mut pending.selected_monitor,
-                                        ALL_MONITORS_INDEX,
-                                        text!(language, AllDisplaysWide),
-                                    );
-                                }
-                            });
-                    });
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if primary_button(
-                            ui,
-                            p,
-                            Some(Icon::Check),
-                            text!(language, AcceptConnection),
-                            Vec2::new(112.0, 34.0),
-                        )
+            });
+            ui.add_space(8.0);
+            session_section_label(ui, p, text!(language, SessionPermissions));
+            ui.horizontal_wrapped(|ui| {
+                icon_segmented_tabs(
+                    ui,
+                    p,
+                    &mut pending.allow_control,
+                    &[
+                        (false, Icon::Eye, text!(language, Watch), false),
+                        (true, Icon::Mouse, text!(language, Control), false),
+                    ],
+                );
+                ui.checkbox(&mut pending.allow_audio, text!(language, ShareAudio));
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                session_section_label(ui, p, text!(language, SessionShareDisplay));
+                pending.selected_monitor = sharing_display_picker(
+                    ui,
+                    language,
+                    pending.selected_monitor,
+                    &pending.req.monitors,
+                );
+            });
+            ui.add_space(8.0);
+            hairline_divider(ui, p.hairline);
+            ui.add_space(4.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 32.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    let allow = if pending.allow_control {
+                        text!(language, SessionAllowControl)
+                    } else {
+                        text!(language, SessionAllowWatch)
+                    };
+                    if primary_button(ui, p, Some(Icon::Check), allow, Vec2::new(112.0, 32.0))
                         .clicked()
-                        {
-                            decision_out = Some(HostConsentDecision {
-                                approved: true,
-                                allow_control: pending.allow_control,
-                                allow_audio: pending.allow_audio,
-                                monitor_index: pending.selected_monitor,
-                            });
-                        }
-                        if secondary_button(ui, p, text!(language, AllowViewingOnly), 34.0)
-                            .clicked()
-                        {
-                            decision_out = Some(HostConsentDecision {
-                                approved: true,
-                                allow_control: false,
-                                allow_audio: pending.allow_audio,
-                                monitor_index: pending.selected_monitor,
-                            });
-                        }
-                        if danger_button(ui, p, text!(language, Decline), 34.0).clicked() {
-                            decision_out = Some(HostConsentDecision {
-                                approved: false,
-                                allow_control: false,
-                                allow_audio: false,
-                                monitor_index: 0,
-                            });
-                        }
-                    });
-                });
-            if let Some(d) = decision_out {
-                let _ = pending.req.decision_tx.send(d);
-            } else {
-                self.pending_consent = Some(pending);
-            }
-            ui.add_space(14.0);
+                    {
+                        approve = Some(true);
+                    }
+                    if secondary_button(ui, p, text!(language, Decline), 32.0).clicked() {
+                        approve = Some(false);
+                    }
+                },
+            );
+        });
+        if let Some(approved) = approve {
+            let _ = pending.req.decision_tx.send(HostConsentDecision {
+                approved,
+                allow_control: approved && pending.allow_control,
+                allow_audio: approved && pending.allow_audio,
+                monitor_index: pending.selected_monitor,
+            });
+        } else {
+            self.pending_consent = Some(pending);
         }
+    }
 
-        // 2. Active Host Sharing Bar
-        if let Some(st) = self.active_host_stats.clone() {
-            let shared_mon_lbl =
-                format_monitor_short_label(language, st.active_monitor, &st.monitors);
-            surface_card(p)
-                .stroke(Stroke::new(1.2_f32, p.success))
-                .inner_margin(Margin::symmetric(16.0, 12.0))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+    pub(super) fn render_host_sharing(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let Some(stats) = self.active_host_stats.clone() else {
+            return;
+        };
+        let language = self.config.language;
+        session_card(p).show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 30.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if danger_button(ui, p, text!(language, SessionStopSharing), 30.0).clicked() {
+                        self.stop_host_now(text!(Language::Chinese, SharingStopped));
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         status_pill(
                             ui,
                             p.success,
-                            &text!(language, SharingWith, st.viewer_id.to_grouped()),
+                            text!(language, SharingScreen),
                             p.success_soft_bg,
                             p.success_text,
                         );
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · {:.0}fps · {:.1}Mbps",
-                                shared_mon_lbl, st.fps, st.bitrate_mbps
-                            ))
-                            .monospace()
-                            .size(12.0)
-                            .color(p.text_secondary),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if danger_button(ui, p, text!(language, Disconnect), 28.0).clicked() {
-                                self.stop_host_now(text!(Language::Chinese, SharingStopped));
-                            }
-                            if secondary_button(
-                                ui,
-                                p,
-                                if st.allow_audio {
-                                    text!(language, Mute)
-                                } else {
-                                    text!(language, EnableAudio)
-                                },
-                                28.0,
+                        let peer_id = stats.viewer_id.to_grouped();
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&peer_id)
+                                    .monospace()
+                                    .size(13.0)
+                                    .color(p.text_primary),
                             )
-                            .clicked()
-                            {
-                                self.send_host_cmd(HostControlCmd::SetAllowAudio(!st.allow_audio));
-                            }
-                            if secondary_button(
-                                ui,
-                                p,
-                                if st.allow_control {
-                                    text!(language, PauseControl)
-                                } else {
-                                    text!(language, ResumeControl)
-                                },
-                                28.0,
-                            )
-                            .clicked()
-                            {
-                                self.send_host_cmd(HostControlCmd::SetAllowControl(
-                                    !st.allow_control,
-                                ));
-                            }
-                            if st.monitors.len() > 1 {
-                                let mut sel_host_mon = st.active_monitor;
-                                egui::ComboBox::from_id_salt("active_host_mon_combo")
-                                    .selected_text(shared_mon_lbl.clone())
-                                    .width(96.0)
-                                    .show_ui(ui, |ui| {
-                                        for m in &st.monitors {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut sel_host_mon,
-                                                    m.index,
-                                                    format_monitor_long_label(
-                                                        language,
-                                                        m.index,
-                                                        &st.monitors,
-                                                    ),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.send_host_cmd(HostControlCmd::SwitchMonitor(
-                                                    m.index,
-                                                ));
-                                            }
-                                        }
-                                        if ui
-                                            .selectable_value(
-                                                &mut sel_host_mon,
-                                                ALL_MONITORS_INDEX,
-                                                text!(language, AllDisplays),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.send_host_cmd(HostControlCmd::SwitchMonitor(
-                                                ALL_MONITORS_INDEX,
-                                            ));
-                                        }
-                                    });
-                            }
-                        });
+                            .truncate(),
+                        )
+                        .on_hover_text(text!(
+                            language,
+                            SharingWith,
+                            peer_id
+                        ));
                     });
-                });
-            ui.add_space(14.0);
+                },
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                session_section_label(ui, p, text!(language, SessionShareDisplay));
+                if stats.monitors.len() > 1 {
+                    let monitor =
+                        sharing_display_picker(ui, language, stats.active_monitor, &stats.monitors);
+                    if monitor != stats.active_monitor {
+                        self.send_host_cmd(HostControlCmd::SwitchMonitor(monitor));
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(format_monitor_short_label(
+                            language,
+                            stats.active_monitor,
+                            &stats.monitors,
+                        ))
+                        .size(12.0)
+                        .color(p.text_secondary),
+                    );
+                }
+                ui.add_space(5.0);
+                if secondary_button(
+                    ui,
+                    p,
+                    if stats.allow_control {
+                        text!(language, PauseControl)
+                    } else {
+                        text!(language, ResumeControl)
+                    },
+                    27.0,
+                )
+                .clicked()
+                {
+                    self.send_host_cmd(HostControlCmd::SetAllowControl(!stats.allow_control));
+                }
+                if secondary_button(
+                    ui,
+                    p,
+                    if stats.allow_audio {
+                        text!(language, Mute)
+                    } else {
+                        text!(language, EnableAudio)
+                    },
+                    27.0,
+                )
+                .clicked()
+                {
+                    self.send_host_cmd(HostControlCmd::SetAllowAudio(!stats.allow_audio));
+                }
+            });
+        });
+        ui.add_space(8.0);
+    }
+
+    pub(super) fn render_remote_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: Palette) {
+        if self.service_setup.is_some() {
+            ui.add_enabled_ui(self.viewer.is_none(), |ui| {
+                self.render_service_setup(ctx, ui, p)
+            });
+            ui.add_space(10.0);
         }
 
-        // 3. Responsive 2-Column (wide) / Stacked 1-Column (narrow) Workspace
+        // Responsive 2-Column (wide) / Stacked 1-Column (narrow) Workspace
         let avail_w = ui.available_width();
         if avail_w >= 740.0 {
             ui.scope(|ui| {
@@ -504,7 +468,9 @@ impl RmtDeskApp {
             self.render_host_identity_card(ui, p);
         }
 
-        self.render_recent_quick_connect_card(ui, p);
+        ui.add_enabled_ui(self.viewer.is_none(), |ui| {
+            self.render_recent_quick_connect_card(ui, p);
+        });
     }
 
     pub(super) fn select_recent_device(&mut self, dev: &SavedDevice) {
@@ -626,17 +592,9 @@ impl RmtDeskApp {
         let my_id = self.identity.device_id();
         let compact_id = my_id.to_compact();
         let grouped_id = my_id.to_grouped();
-        let mut copied = false;
-
-        surface_card(p).show(ui, |ui| {
+        session_card(p).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                card_header(
-                    ui,
-                    p,
-                    Icon::Monitor,
-                    text!(language, ReceiveSupport),
-                    Some(text!(language, ShareDeviceDetails)),
-                );
+                card_header(ui, p, Icon::Monitor, text!(language, ReceiveSupport), None);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.config.allow_remote_assist {
                         status_pill(
@@ -659,21 +617,19 @@ impl RmtDeskApp {
             });
             ui.add_space(14.0);
 
-            // Unified Inset Device ID Plate (click directly to copy!)
             let id_plate = inset_plate(p).show(ui, |ui| {
                 ui.set_width((ui.available_width()).max(120.0));
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(text!(language, CopyableDeviceId))
+                        RichText::new(text!(language, LocalDeviceId))
                             .size(12.0)
                             .color(p.text_muted),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icon_pill_button(ui, p, Icon::Copy, text!(language, CopyId), true)
                             .clicked()
-                            && clipboard_set_text(&compact_id).is_ok()
                         {
-                            copied = true;
+                            let _ = clipboard_set_text(&compact_id);
                         }
                     });
                 });
@@ -690,76 +646,18 @@ impl RmtDeskApp {
                         .strong()
                         .color(p.text_primary),
                 );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    icon_badge(
-                        ui,
-                        Icon::Lock,
-                        text!(language, EndToEndEncryption),
-                        p.track_bg,
-                        p.text_muted,
-                    );
-                });
             });
             if id_plate
                 .response
                 .interact(Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
-                && clipboard_set_text(&compact_id).is_ok()
             {
-                copied = true;
+                let _ = clipboard_set_text(&compact_id);
             }
 
-            ui.add_space(14.0);
-
-            if !self.config.allow_remote_assist {
-                inset_plate(p).show(ui, |ui| {
-                    ui.set_width((ui.available_width()).max(120.0));
-                    ui.horizontal_wrapped(|ui| {
-                        draw_icon(ui, Icon::Shield, 15.0, p.warning_text);
-                        ui.label(
-                            RichText::new(text!(language, SupportDisabled))
-                                .size(12.5)
-                                .color(p.warning_text),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon_pill_button(
-                                ui,
-                                p,
-                                Icon::Settings,
-                                text!(language, SecuritySettings),
-                                true,
-                            )
-                            .clicked()
-                            {
-                                self.nav_tab = NavTab::Settings;
-                                self.settings_tab = SettingsTab::Security;
-                            }
-                        });
-                    });
-                });
-            } else if !self.config.connect_auth_mode.uses_code() {
-                inset_plate(p).show(ui, |ui| {
-                    ui.set_width((ui.available_width()).max(120.0));
-                    ui.horizontal_wrapped(|ui| {
-                        draw_icon(ui, Icon::Shield, 15.0, p.accent_text);
-                        ui.label(
-                            RichText::new(text!(language, ManualApprovalInfo))
-                                .size(12.5)
-                                .color(p.text_secondary),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon_pill_button(ui, p, Icon::Sliders, text!(language, Adjust), true)
-                                .clicked()
-                            {
-                                self.nav_tab = NavTab::Settings;
-                                self.settings_tab = SettingsTab::Security;
-                            }
-                        });
-                    });
-                });
-            } else {
+            if self.config.allow_remote_assist && self.config.connect_auth_mode.uses_code() {
+                ui.add_space(10.0);
                 if self.config.code_verification_kind.allows_temporary() {
                     if let Some((code, rem)) = self.cached_temp_code.clone() {
                         inset_plate(p).show(ui, |ui| {
@@ -807,20 +705,12 @@ impl RmtDeskApp {
                                         true,
                                     )
                                     .clicked()
-                                        && clipboard_set_text(&format_invite_text(&my_id, &code))
-                                            .is_ok()
                                     {
-                                        copied = true;
+                                        let _ =
+                                            clipboard_set_text(&format_invite_text(&my_id, &code));
                                     }
                                 });
                             });
-                            let frac = (rem as f32 / INVITE_TTL.as_secs() as f32).clamp(0.0, 1.0);
-                            ui.add_space(8.0);
-                            ui.add(
-                                egui::ProgressBar::new(frac)
-                                    .desired_height(3.0)
-                                    .fill(p.accent),
-                            );
                         });
                     }
                 }
@@ -845,9 +735,6 @@ impl RmtDeskApp {
                 }
             }
         });
-        if copied {
-            self.show_notice(text!(language, Copied), false);
-        }
     }
 
     pub(super) fn render_connect_remote_card(
@@ -859,8 +746,8 @@ impl RmtDeskApp {
         let language = self.config.language;
         let compact = ctx.screen_rect().height() < 500.0;
         let field_height = if compact { 34.0 } else { 38.0 };
-        let form_gap = if compact { 5.0 } else { 8.0 };
-        let card = surface_card(p);
+        let form_gap = if compact { 4.0 } else { 7.0 };
+        let card = session_card(p);
         let card = if compact {
             card.inner_margin(Margin::symmetric(12.0, 8.0))
         } else {
@@ -870,149 +757,149 @@ impl RmtDeskApp {
             if compact {
                 ui.spacing_mut().item_spacing.y = 3.0;
             }
-            ui.horizontal_wrapped(|ui| {
-                card_header(ui, p, Icon::Remote, text!(language, ConnectToDevice), None);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    icon_segmented_tabs(
+            let pending = self.viewer.is_some();
+            let enter_pressed = ui
+                .add_enabled_ui(!pending, |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), 35.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            icon_segmented_tabs(
+                                ui,
+                                p,
+                                &mut self.view_only_mode,
+                                &[
+                                    (false, Icon::Mouse, text!(language, Control), false),
+                                    (true, Icon::Eye, text!(language, Watch), false),
+                                ],
+                            );
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                card_header(
+                                    ui,
+                                    p,
+                                    Icon::Remote,
+                                    text!(language, ConnectToDevice),
+                                    None,
+                                );
+                            });
+                        },
+                    );
+                    ui.add_space(form_gap);
+
+                    ui.horizontal(|ui| {
+                        draw_icon(ui, Icon::Devices, 13.0, p.text_muted);
+                        session_section_label(ui, p, text!(language, PartnerDeviceId));
+                    });
+                    let (id_resp, _) = styled_input_with_action(
                         ui,
                         p,
-                        &mut self.view_only_mode,
-                        &[
-                            (false, Icon::Mouse, text!(language, Control), false),
-                            (true, Icon::Eye, text!(language, Watch), false),
-                        ],
+                        StyledInput {
+                            id: "connect_target_id_input",
+                            value: &mut self.connection_form.id,
+                            hint: text!(language, DeviceIdHint),
+                            password: false,
+                            monospace: true,
+                            font_size: 16.0,
+                            height: field_height,
+                        },
+                        None,
                     );
-                });
-            });
-            ui.add_space(form_gap);
+                    if id_resp.changed() {
+                        self.connection_form.error = None;
+                        clamp_chars(&mut self.connection_form.id, 64);
+                        if parse_invite_text(&self.connection_form.id).is_some() {
+                            self.connection_form.normalize_id();
+                        }
+                    }
+                    if !pending && id_resp.lost_focus() {
+                        self.connection_form.normalize_id();
+                    }
+                    let id_enter =
+                        id_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-            ui.horizontal(|ui| {
-                draw_icon(ui, Icon::Devices, 13.0, p.text_muted);
-                ui.label(
-                    RichText::new(text!(language, PartnerDeviceId))
-                        .size(12.5)
-                        .color(p.text_muted),
-                );
-            });
-            if !compact {
-                ui.add_space(5.0);
-            }
-            let (id_resp, _) = styled_input_with_action(
-                ui,
-                p,
-                StyledInput {
-                    id: "connect_target_id_input",
-                    value: &mut self.connection_form.id,
-                    hint: text!(language, DeviceIdHint),
-                    password: false,
-                    monospace: true,
-                    font_size: 16.0,
-                    height: field_height,
-                },
-                None,
-            );
-            if id_resp.changed() {
-                self.connection_form.error = None;
-                clamp_chars(&mut self.connection_form.id, 64);
-                if parse_invite_text(&self.connection_form.id).is_some() {
-                    self.connection_form.normalize_id();
+                    ui.add_space(form_gap);
+
+                    ui.horizontal(|ui| {
+                        draw_icon(ui, Icon::Key, 13.0, p.text_muted);
+                        session_section_label(ui, p, text!(language, ConnectionCode));
+                    });
+                    let (code_resp, toggle_vis) = styled_input_with_action(
+                        ui,
+                        p,
+                        StyledInput {
+                            id: "connect_code_input",
+                            value: &mut self.connection_form.code,
+                            hint: text!(language, ConnectionCodeHint),
+                            password: !self.connection_form.reveal_code,
+                            monospace: true,
+                            font_size: 15.0,
+                            height: field_height,
+                        },
+                        Some(if self.connection_form.reveal_code {
+                            InputAction::IconOnly(Icon::EyeOff, text!(language, HideCode))
+                        } else {
+                            InputAction::IconOnly(Icon::Eye, text!(language, ShowCode))
+                        }),
+                    );
+                    if self.connection_form.focus_code {
+                        code_resp.request_focus();
+                        code_resp.scroll_to_me(None);
+                        self.connection_form.focus_code = false;
+                    }
+                    if code_resp.changed() {
+                        self.connection_form.error = None;
+                        clamp_chars(&mut self.connection_form.code, 32);
+                    }
+                    if toggle_vis {
+                        self.connection_form.reveal_code = !self.connection_form.reveal_code;
+                    }
+                    let enter_pressed = id_enter
+                        || (code_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+
+                    enter_pressed
+                })
+                .inner;
+
+            ui.add_space(if compact { 5.0 } else { 8.0 });
+            if pending {
+                let status = match self.viewer_phase {
+                    Some(ViewerPhase::WaitingHostConsent { .. }) => {
+                        text!(language, SessionWaitApproval)
+                    }
+                    Some(ViewerPhase::Streaming(_)) => text!(language, WaitingForVideo),
+                    Some(ViewerPhase::Reconnecting { .. }) => text!(language, Reconnecting),
+                    _ => text!(language, Connecting),
+                };
+                if pending_connection_row(ui, p, field_height, status, text!(language, Cancel)) {
+                    self.disconnect_viewer_now(ctx);
                 }
-            }
-            if id_resp.lost_focus() {
-                self.connection_form.normalize_id();
-            }
-            let id_enter =
-                id_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-
-            ui.add_space(form_gap);
-
-            ui.horizontal(|ui| {
-                draw_icon(ui, Icon::Key, 13.0, p.text_muted);
-                ui.label(
-                    RichText::new(text!(language, ConnectionCode))
-                        .size(12.5)
-                        .color(p.text_muted),
-                );
-            });
-            if !compact {
-                ui.add_space(5.0);
-            }
-            let (code_resp, toggle_vis) = styled_input_with_action(
-                ui,
-                p,
-                StyledInput {
-                    id: "connect_code_input",
-                    value: &mut self.connection_form.code,
-                    hint: text!(language, ConnectionCodeHint),
-                    password: !self.connection_form.reveal_code,
-                    monospace: true,
-                    font_size: 15.0,
-                    height: field_height,
-                },
-                Some(if self.connection_form.reveal_code {
-                    InputAction::IconOnly(Icon::EyeOff, text!(language, HideCode))
-                } else {
-                    InputAction::IconOnly(Icon::Eye, text!(language, ShowCode))
-                }),
-            );
-            if self.connection_form.focus_code {
-                code_resp.request_focus();
-                code_resp.scroll_to_me(None);
-                self.connection_form.focus_code = false;
-            }
-            if code_resp.changed() {
-                self.connection_form.error = None;
-                clamp_chars(&mut self.connection_form.code, 32);
-            }
-            if toggle_vis {
-                self.connection_form.reveal_code = !self.connection_form.reveal_code;
-            }
-            let enter_pressed = id_enter
-                || (code_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-
-            ui.add_space(if compact { 6.0 } else { 12.0 });
-            let btn_w = ui.available_width().max(120.0);
-            let (cta_icon, cta_label) = if self.view_only_mode {
-                (Icon::Eye, text!(language, StartWatching))
             } else {
-                (Icon::ArrowRight, text!(language, StartControl))
-            };
-            if primary_button(
-                ui,
-                p,
-                Some(cta_icon),
-                cta_label,
-                Vec2::new(btn_w, field_height),
-            )
-            .clicked()
-                || enter_pressed
-            {
-                self.initiate_connection(ctx);
+                let btn_w = ui.available_width().max(120.0);
+                let (icon, label) = if self.view_only_mode {
+                    (Icon::Eye, text!(language, StartWatching))
+                } else {
+                    (Icon::ArrowRight, text!(language, StartControl))
+                };
+                if primary_button(ui, p, Some(icon), label, Vec2::new(btn_w, field_height))
+                    .clicked()
+                    || (ui.is_enabled() && enter_pressed)
+                {
+                    self.initiate_connection(ctx);
+                }
             }
 
             if let Some(ref err_msg) = self.connection_form.error {
                 ui.add_space(6.0);
-                let banner = Frame::none()
-                    .fill(p.danger_soft_bg)
-                    .stroke(Stroke::new(1.0_f32, p.danger))
-                    .rounding(Rounding::same(8.0))
-                    .inner_margin(Margin::symmetric(10.0, 7.0))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            draw_icon(ui, Icon::Info, 14.0, p.danger_text);
-                            let message = peer_notice(language, err_msg);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(message.as_ref())
-                                        .size(12.0)
-                                        .color(p.danger_text),
-                                )
-                                .wrap(),
-                            );
-                        });
-                    });
+                let display = if language == Language::Chinese {
+                    err_msg.strip_prefix("signaling error: ").unwrap_or(err_msg)
+                } else {
+                    err_msg
+                };
+                let message = peer_notice(language, display);
+                let banner = connection_error(ui, p, &message);
                 if std::mem::take(&mut self.connection_form.scroll_to_error) {
-                    banner.response.scroll_to_me(Some(Align::BOTTOM));
+                    banner.scroll_to_me(Some(Align::BOTTOM));
                 }
             }
         });

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{io::IoSlice, time::Duration};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
@@ -114,18 +114,25 @@ impl<W: AsyncWrite + Unpin> TcpFrameWriter<W> {
         let result = tokio::time::timeout_at(frame.deadline, async {
             let header_len = frame.header.len();
             while frame.written < header_len + frame.payload.len() {
-                let remaining = if frame.written < header_len {
-                    &frame.header[frame.written..]
+                let bytes = if frame.written < header_len && self.writer.is_write_vectored() {
+                    let slices = [
+                        IoSlice::new(&frame.header[frame.written..]),
+                        IoSlice::new(&frame.payload),
+                    ];
+                    self.writer.write_vectored(&slices).await?
+                } else if frame.written < header_len {
+                    self.writer.write(&frame.header[frame.written..]).await?
                 } else {
-                    &frame.payload[frame.written - header_len..]
+                    self.writer
+                        .write(&frame.payload[frame.written - header_len..])
+                        .await?
                 };
-                let bytes = self.writer.write(remaining).await?;
                 if bytes == 0 {
                     return Err(std::io::ErrorKind::WriteZero.into());
                 }
                 frame.written += bytes;
             }
-            Ok::<(), std::io::Error>(())
+            self.writer.flush().await
         })
         .await;
         self.pending = None;

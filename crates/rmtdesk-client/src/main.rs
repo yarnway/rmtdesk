@@ -70,6 +70,10 @@ struct Args {
     #[arg(long)]
     print_identity: bool,
 
+    /// Print the device's public Ed25519 key for cloud enrollment.
+    #[arg(long)]
+    print_device_public_key: bool,
+
     /// Run a real-machine hardware codec, WASAPI audio, P2P streaming, file transfer & reconnect benchmark
     #[arg(long)]
     self_test_benchmark: bool,
@@ -193,6 +197,12 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    if args.print_device_public_key {
+        let identity = load_or_create_identity(&data_dir);
+        println!("{}", identity.public_key_hex());
+        return Ok(());
+    }
+
     if args.self_test_benchmark {
         benchmark::run_real_machine_benchmark();
         return Ok(());
@@ -225,15 +235,17 @@ fn main() -> eframe::Result<()> {
         None
     };
 
-    if args.embedded_server {
-        cfg.embedded_server_enabled = true;
-        cfg.server_addr = format!("127.0.0.1:{}", cfg.embedded_server_port);
-    }
     if let Some(srv) = args.server {
-        cfg.server_addr = srv;
-    }
-    if let Some(tok) = args.token {
-        cfg.server_token = tok;
+        // Preserve the old CLI behavior when a token was already configured.
+        let token = args.token.unwrap_or_else(|| cfg.server_token.clone());
+        cfg.use_shared_server(srv, token);
+    } else {
+        if args.embedded_server {
+            cfg.use_embedded_server();
+        }
+        if let Some(tok) = args.token {
+            cfg.server_token = tok;
+        }
     }
 
     let identity = Arc::new(load_or_create_identity(&data_dir));

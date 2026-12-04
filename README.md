@@ -15,7 +15,17 @@ RMTDesk 是一款开源的原生远程桌面工具，提供远程协助、桌面
 
 Windows 7 SP1 需要可用的 OpenGL 驱动和 Media Foundation。N/KN 版本需安装相应的 Media Feature Pack。Windows 客户端可在「设置 → 关于」检查更新，应用在启动安装前会核对 GitHub Release 提供的 SHA-256 摘要。
 
-## 快速连接
+## 跨城市连接
+
+两台电脑分别位于不同网络时，可从 1.1.0 起在 Linux 公网服务器部署 RMTDesk 共用服务。信令和中继统一使用 TLS TCP `443`。服务器按设备公钥、连接权限和分组授权，用户无需注册或登录账号。1.1.2 服务端支持在线更新设备权限。软件发布版本及下载链接见上表。
+
+1. 按 [阿里云 ECS 部署指南](docs/DEPLOY_ALIYUN.md) 部署服务，并登记两台电脑的设备公钥。
+2. 在两台电脑上打开「远程连接 → 跨城市连接」，填入同一个 `tls://` 服务地址，点击「测试并接入」。确认两端均显示「云端服务」和「在线」。
+3. 协助端填入被控端提供的设备 ID 和验证码，选择「观看」或「控制」并发起连接。
+
+在两端共同接入的私有 VPN 内，也可使用下文的 TCP/UDP 服务。v1.0.0 客户端可通过 `--server` 和 `--token` 接入该服务。
+
+## 局域网连接
 
 以下步骤适用于两台处于同一局域网的 Windows 电脑。远程会话的两端必须连接到同一台信令服务。
 
@@ -31,26 +41,29 @@ Windows 7 SP1 需要可用的 OpenGL 驱动和 Media Foundation。N/KN 版本需
 ## 会话功能
 
 - **访问权限** — 支持临时验证码和自定义验证码，可要求被控端手动确认。观看模式适用于只需查看画面的场景。
-- **画面与连接** — 支持多显示器标签及全部屏幕视图，画质随网络状况自动调整。默认优先尝试 UDP 直连，再尝试 UDP 中继和 TCP 中继。
+- **画面与连接** — 会话顶部提供显示器标签、观看与控制切换、声音和全屏。画质随网络状况自动调整。云端模式采用 TLS TCP 中继，局域网或 VPN 模式依次尝试 UDP 直连、UDP 中继和 TCP 中继。
 - **键鼠、声音与文件** — 支持键鼠操作、剪贴板同步和文件传输。文件接收目录可在设置中更改。远端声音默认关闭，可通过会话工具栏开启。
-- **会话恢复** — 链路中断时保留最后一帧与显示器标签，并自动尝试重连。
+- **连接与授权** — 在连接按钮的位置显示进度，并可随时取消。收到首帧后进入远程桌面。手动确认时，被控端可以选择观看或控制权限、共享屏幕和系统声音。
+- **恢复与断开** — 链路中断时保留最后一帧，暂停远程键鼠并自动尝试重连。可从工具栏断开并直接返回连接页，连接失败时在表单内查看原因。
 - **客户端设置** — 支持简体中文和英文、深浅主题、最近连接设备及系统代理。
 
-## 自建信令与中继服务
+## 局域网与 VPN 服务
 
 独立服务负责设备注册、连接协商和中继转发。远程会话采用端到端加密，中继转发加密流量。
 
-在安装目录或构建产物目录运行 `rmtdesk-server.exe`。以下示例使用 TCP 和 UDP `21116` 端口，并用共享令牌限制设备注册。将示例值替换为部署使用的地址和令牌。
+在安装目录或构建产物目录运行 `rmtdesk-server.exe`。以下示例使用私有地址的 TCP 和 UDP `21116` 端口，并用共享令牌限制设备注册。将示例值替换为部署使用的地址和令牌。
 
 ```powershell
 # 在服务端运行
 .\rmtdesk-server.exe --tcp-bind 0.0.0.0:21116 --udp-bind 0.0.0.0:21116 --token "<部署令牌>"
 
 # 在两台客户端分别运行
-& "$env:LOCALAPPDATA\RMTDesk\rmtdesk-client.exe" --server rmt.example.com:21116 --token "<部署令牌>"
+& "$env:LOCALAPPDATA\RMTDesk\rmtdesk-client.exe" --server 192.168.1.100:21116 --token "<部署令牌>"
 ```
 
-在服务所在主机的防火墙中放行对应端口。部署令牌用于连接服务，远程会话仍使用被控端配置的验证码或本机确认。「设置 → 网络」选择「系统代理」时，HTTP 代理需要允许向服务器端口建立 CONNECT 隧道。
+在服务所在主机的防火墙或云安全组中放行对应端口。部署令牌用于注册设备，远程会话仍需按被控端的验证码或确认方式授权。注册请求使用 TCP，使用私有 VPN 可以保护注册链路。「设置 → 网络」选择「系统代理」时，HTTP 代理需要允许向服务器端口建立 CONNECT 隧道。
+
+Linux 服务端可在仓库根目录执行 `cargo build --locked --release -p rmtdesk-server`，构建产物为 `target/release/rmtdesk-server`。
 
 ## 从源码构建
 
@@ -91,6 +104,12 @@ v1.0.0 通过 52 项工作区自动测试，并在 Windows 11 验证了覆盖升
 .\dist\rmtdesk-client.exe --self-test-benchmark | Out-String
 ```
 
+自动画质使用可重复的网络反馈回放验收。固定相同的采样时间和输入，比较最低码率、首次降档时间及最终档位。修改策略时，把新发现的拥塞、抖动或解码积压场景加入回放，再执行全链路测试。
+
+```powershell
+cargo test --locked -p rmtdesk-net abr::tests::replay -- --nocapture
+```
+
 安装包生命周期验证见 [安装包测试脚本](scripts/test-installer.ps1)，版本验收记录见 [v1.0.0 发布说明](https://github.com/yarnway/rmtdesk/releases/tag/v1.0.0)。
 
 ## 源码结构
@@ -100,7 +119,7 @@ v1.0.0 通过 52 项工作区自动测试，并在 Windows 11 验证了覆盖升
 | [`rmtdesk-client`](crates/rmtdesk-client) | 桌面界面、客户端配置、会话交互和更新 |
 | [`rmtdesk-net`](crates/rmtdesk-net) | 连接协商、传输、远程会话和文件传输 |
 | [`rmtdesk-proto`](crates/rmtdesk-proto) | 通信协议、设备身份、验证码和会话加密 |
-| [`rmtdesk-server`](crates/rmtdesk-server) | 信令、UDP 端点探测和 TCP/UDP 中继 |
+| [`rmtdesk-server`](crates/rmtdesk-server) | 云端设备认证与授权、信令、UDP 端点探测和 TCP/UDP 中继 |
 | [`rmtdesk-ffi`](crates/rmtdesk-ffi) 与 [`hal`](hal) | Rust 接口及 Windows C11、macOS Objective-C 原生实现 |
 
 版本记录见 [GitHub Releases](https://github.com/yarnway/rmtdesk/releases) 和 [历史标签](https://github.com/yarnway/rmtdesk/tags)。1.0 之前的更新摘要可查阅 [旧版更新记录](https://github.com/yarnway/rmtdesk/blob/v1.0.0/README.md)。

@@ -44,16 +44,21 @@ pub(super) fn spawn_host_background_dispatcher(
                     share_audio_default: true,
                     allow_file_transfer: true,
                 });
+            let native_capture = matches!(deps.capture_source, CaptureSource::Native);
             let cfg = HostSessionConfig {
                 capture_source: deps.capture_source,
-                audio_source: AudioSource::NativeLoopback,
+                audio_source: if native_capture {
+                    AudioSource::NativeLoopback
+                } else {
+                    AudioSource::SyntheticTone
+                },
                 file_receive_dir: deps.file_receive_dir_rx.clone(),
                 auto_clipboard: prefs.auto_clipboard,
                 allow_file_transfer: prefs.allow_file_transfer,
                 auto_accept: false,
                 auto_accept_allow_control: true,
                 auto_accept_allow_audio: prefs.share_audio_default,
-                inject_os_input: true,
+                inject_os_input: native_capture,
             };
 
             let ui_events = deps.ui_events.clone();

@@ -7,26 +7,27 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, ColorImage, Frame, Layout, Margin, RichText, Rounding, Sense,
-    Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand,
+    self, Align, Color32, ColorImage, Frame, Layout, Margin, RichText, Rounding, Sense, Stroke,
+    TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::{mpsc, watch, Mutex};
 
 use rmtdesk_ffi::platform::{
-    autostart_is_enabled, clipboard_get_text, clipboard_sequence, clipboard_set_text,
-    set_prevent_sleep, window_post_close, window_set_visible,
+    autostart_is_enabled, clipboard_set_text, set_prevent_sleep, window_post_close,
+    window_set_visible,
 };
 use rmtdesk_ffi::tray::{SystemTray, TrayEvent};
 use rmtdesk_net::file_transfer::{default_receive_dir, FileTransferProgress};
 use rmtdesk_net::session_mgr::{
-    run_host_session, start_viewer_session_with_audio, AudioSource, CaptureSource, HostConsentDecision,
-    HostConsentRequest, HostControlCmd, HostEvent, HostSessionConfig, HostSessionStats, ViewerCmd,
-    ViewerAudioOptions, ViewerHandle, ViewerPhase, ViewerStats,
+    run_host_session, start_viewer_session_with_audio, AudioSource, CaptureSource,
+    HostConsentDecision, HostConsentRequest, HostControlCmd, HostEvent, HostSessionConfig,
+    HostSessionStats, ViewerAudioOptions, ViewerCmd, ViewerConnectStage, ViewerHandle, ViewerPhase,
+    ViewerStats,
 };
 use rmtdesk_net::signaling_client::{IncomingPairInfo, SignalingClient, SignalingStatus};
 use rmtdesk_proto::identity::{DeviceId, DeviceIdentity};
-use rmtdesk_proto::invite::{format_invite_text, parse_invite_text, InviteManager, INVITE_TTL};
+use rmtdesk_proto::invite::{format_invite_text, InviteManager};
 use rmtdesk_proto::session::{MonitorInfo, QualityPreset, ALL_MONITORS_INDEX};
 use rmtdesk_proto::signaling::OsKind;
 use rmtdesk_server::{start_server, ServerConfig};
@@ -36,10 +37,10 @@ use crate::connection_form::ConnectionForm;
 use crate::icon::build_app_icon;
 use crate::icons::{draw_icon, paint_icon, Icon};
 use crate::theme::{
-    apply_theme, card_header, compact_input, danger_button, hairline_divider, icon_badge,
-    icon_close_button, icon_pill_button, icon_segmented_tabs, inset_plate, install_fonts,
-    nav_item_button, page_header, primary_button, secondary_button, status_pill,
-    styled_input_with_action, surface_card, InputAction, Palette, StyledInput,
+    apply_theme, card_header, compact_input, danger_button, hairline_divider, icon_close_button,
+    icon_pill_button, icon_segmented_tabs, inset_plate, install_fonts, nav_item_button,
+    primary_button, secondary_button, status_pill, styled_input_with_action, surface_card,
+    InputAction, Palette, StyledInput,
 };
 use crate::updater::UpdateState;
 use crate::viewer_input::ViewerInputTracker;
@@ -49,6 +50,8 @@ mod devices;
 mod format;
 mod nav;
 mod remote;
+mod service;
+mod session_ui;
 mod settings;
 mod viewer;
 
@@ -57,6 +60,7 @@ use self::format::{
     clamp_chars, format_monitor_long_label, format_monitor_short_label, group_temp_code,
     non_empty_opt, set_tray_language, truncate_str,
 };
+use self::service::ServiceSetup;
 use self::settings::SettingsTab;
 use self::viewer::spawn_viewer_wakeup_bridge;
 
@@ -85,7 +89,6 @@ struct PendingConsentUi {
 
 struct HeaderNotice {
     message: String,
-    is_error: bool,
     expires_at: Instant,
 }
 
@@ -105,11 +108,6 @@ pub struct RmtDeskApp {
     pending_win_size: Option<(f32, f32, Instant)>,
     pending_minimized_frames: u8,
 
-    // Passive clipboard invite recognition
-    last_clip_seq: u32,
-    detected_clip_invite: Option<(DeviceId, String)>,
-
-    // System tray & lifecycle
     tray: Option<SystemTray>,
     tray_quit_flag: Arc<AtomicBool>,
     tray_rx: std::sync::mpsc::Receiver<TrayEvent>,
@@ -142,7 +140,7 @@ pub struct RmtDeskApp {
     viewer_connected: bool,
     input_tracker: ViewerInputTracker,
     view_only_mode: bool,
-    pill_expanded: bool,
+    session_options_open: bool,
     monitor_popover_open: bool,
     is_fullscreen: bool,
     video_fit_window: bool,
@@ -150,7 +148,6 @@ pub struct RmtDeskApp {
     release_input_pending: bool,
     audio_volume: f32,
     latest_transfer: Option<FileTransferProgress>,
-    transfer_dismissed_id: u64,
 
     // Online Updater state
     update_state: Arc<StdMutex<UpdateState>>,
@@ -158,6 +155,7 @@ pub struct RmtDeskApp {
     // UI Form state
     nav_tab: NavTab,
     settings_tab: SettingsTab,
+    service_setup: Option<ServiceSetup>,
     connection_form: ConnectionForm,
     device_search: String,
     permanent_code_input: String,
@@ -206,18 +204,16 @@ impl RmtDeskApp {
             }
         }
 
-        let embedded_server_task = (config.embedded_server_enabled
-            && config.server_addr == format!("127.0.0.1:{}", config.embedded_server_port))
-            .then(|| {
-                spawn_embedded_server(&rt, config.embedded_server_port, &config.server_token)
-            });
+        let embedded_server_task = config
+            .uses_embedded_server()
+            .then(|| spawn_embedded_server(&rt, config.embedded_server_port, &config.server_token));
 
         let _rt_guard = rt.enter();
         let token = non_empty_opt(&config.server_token);
-        let (sig, pair_rx_async) = SignalingClient::connect_with_proxy(
+        let (sig, pair_rx_async) = SignalingClient::connect_with_identity(
             config.server_addr.clone(),
             token,
-            identity.device_id(),
+            Arc::clone(&identity),
             config.proxy_mode,
         );
         let host_ctrl_slot = Arc::new(StdMutex::new(None));
@@ -294,8 +290,6 @@ impl RmtDeskApp {
             cached_perm_code: initial_perm_snap,
             pending_win_size: None,
             pending_minimized_frames: if start_minimized { 3 } else { 0 },
-            last_clip_seq: clipboard_sequence(),
-            detected_clip_invite: None,
             tray,
             tray_quit_flag,
             tray_rx,
@@ -322,7 +316,7 @@ impl RmtDeskApp {
             viewer_connected: false,
             input_tracker,
             view_only_mode: default_view_only,
-            pill_expanded: false,
+            session_options_open: false,
             monitor_popover_open: false,
             is_fullscreen: false,
             video_fit_window: true,
@@ -330,10 +324,10 @@ impl RmtDeskApp {
             release_input_pending: false,
             audio_volume: 1.0,
             latest_transfer: None,
-            transfer_dismissed_id: 0,
             update_state: Arc::new(StdMutex::new(UpdateState::Idle)),
             nav_tab: NavTab::Remote,
             settings_tab: SettingsTab::General,
+            service_setup: None,
             connection_form: ConnectionForm::default(),
             device_search: String::new(),
             permanent_code_input: initial_perm_input,
@@ -345,19 +339,15 @@ impl RmtDeskApp {
         };
         if config_recovered {
             let lang = app.config.language;
-            app.show_notice(text!(lang, ConfigRecovered), true);
+            app.show_error(text!(lang, ConfigRecovered));
         }
         app
     }
 
-    pub(super) fn show_notice(&mut self, msg: impl Into<String>, is_error: bool) {
-        if !is_error && self.notice.as_ref().is_some_and(|notice| notice.is_error) {
-            return;
-        }
+    pub(super) fn show_error(&mut self, msg: impl Into<String>) {
         self.notice = Some(HeaderNotice {
             message: msg.into(),
-            is_error,
-            expires_at: Instant::now() + Duration::from_secs(if is_error { 8 } else { 4 }),
+            expires_at: Instant::now() + Duration::from_secs(8),
         });
     }
 
@@ -392,23 +382,8 @@ impl RmtDeskApp {
         }
     }
 
-    fn check_clipboard_invite(&mut self) {
-        if !self.config.clipboard_invite_detect || self.viewer.is_some() {
-            self.detected_clip_invite = None;
-            return;
-        }
-        let seq = clipboard_sequence();
-        if seq == self.last_clip_seq {
-            return;
-        }
-        self.last_clip_seq = seq;
-        self.detected_clip_invite = clipboard_get_text()
-            .ok()
-            .and_then(|text| parse_invite_text(&text))
-            .filter(|(id, _)| *id != self.identity.device_id());
-    }
-
-    pub(super) fn disconnect_viewer_now(&mut self, ctx: &egui::Context, notice: Option<String>) {
+    pub(super) fn disconnect_viewer_now(&mut self, ctx: &egui::Context) {
+        self.close_confirm_open = false;
         if let Some(task) = self.viewer_wake_task.take() {
             task.abort();
         }
@@ -420,17 +395,15 @@ impl RmtDeskApp {
         self.viewer_reconnect_stats = None;
         self.video_texture = None;
         self.viewer_connected = false;
+        self.view_only_mode = self.config.default_view_only;
         self.latest_transfer = None;
-        self.pill_expanded = false;
+        self.session_options_open = false;
         self.monitor_popover_open = false;
         self.input_tracker.release_focus();
         self.release_input_pending = false;
         if self.is_fullscreen {
             self.is_fullscreen = false;
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-        }
-        if let Some(msg) = notice {
-            self.show_notice(msg, false);
         }
     }
 
@@ -471,7 +444,7 @@ impl RmtDeskApp {
     pub(super) fn persist_config(&mut self) {
         let language = self.config.language;
         if self.config.try_save(&self.data_dir).is_err() {
-            self.show_notice(text!(language, SaveFailed), true);
+            self.show_error(text!(language, SaveFailed));
         }
     }
 
@@ -492,7 +465,7 @@ impl RmtDeskApp {
             .remove_recent_device(&self.data_dir, device_id)
             .is_err()
         {
-            self.show_notice(text!(language, SaveFailed), true);
+            self.show_error(text!(language, SaveFailed));
             return;
         }
         self.last_removed_device = Some((idx, removed, Instant::now() + Duration::from_secs(8)));
@@ -551,10 +524,10 @@ impl RmtDeskApp {
         }
         self.signaling.shutdown();
         let token = non_empty_opt(&self.config.server_token);
-        let (sig, pair_rx_async) = SignalingClient::connect_with_proxy(
+        let (sig, pair_rx_async) = SignalingClient::connect_with_identity(
             self.config.server_addr.clone(),
             token,
-            self.identity.device_id(),
+            Arc::clone(&self.identity),
             self.config.proxy_mode,
         );
         self.signaling = Arc::new(sig);
@@ -637,7 +610,7 @@ impl RmtDeskApp {
         }
 
         self.refresh_invite_snapshot();
-        self.check_clipboard_invite();
+        self.poll_service_check(ctx);
 
         while let Ok(ev) = self.tray_rx.try_recv() {
             match ev {
@@ -706,13 +679,12 @@ impl RmtDeskApp {
                     self.active_host_stats = Some(st);
                     self.refresh_invite_snapshot();
                 }
-                HostEvent::StatsUpdated(st) => {
+                HostEvent::StatsUpdated(st) if self.active_host_stats.is_some() => {
                     self.active_host_stats = Some(st);
                 }
-                HostEvent::FileReceived { message, .. } => {
-                    self.show_notice(message, false);
-                }
-                HostEvent::InputReceived(_) => {}
+                HostEvent::StatsUpdated(_)
+                | HostEvent::FileReceived { .. }
+                | HostEvent::InputReceived(_) => {}
                 HostEvent::Ended(_) => {
                     self.pending_consent = None;
                     self.active_host_stats = None;
@@ -729,6 +701,15 @@ impl RmtDeskApp {
                 match &phase {
                     ViewerPhase::Ended(msg) => {
                         viewer_ended_msg = Some(msg.clone());
+                    }
+                    ViewerPhase::PeerOffline => {
+                        viewer_ended_msg = Some(
+                            if rmtdesk_net::proxy::is_loopback_server(&self.config.server_addr) {
+                                text!(language, TargetMissingOnLocalService).into()
+                            } else {
+                                text!(language, TargetMissingOnSharedService).into()
+                            },
+                        );
                     }
                     _ if phase_changed.is_err() => {
                         viewer_ended_msg = Some(text!(language, SessionClosed).into());
@@ -751,11 +732,7 @@ impl RmtDeskApp {
             }
 
             if v.transfer_rx.has_changed().unwrap_or(false) {
-                if let Some(prog) = v.transfer_rx.borrow_and_update().clone() {
-                    if prog.transfer_id != self.transfer_dismissed_id {
-                        self.latest_transfer = Some(prog);
-                    }
-                }
+                self.latest_transfer = v.transfer_rx.borrow_and_update().clone();
             }
 
             if v.frame_rx.has_changed().unwrap_or(false) {
@@ -764,9 +741,7 @@ impl RmtDeskApp {
                     let expected_len = (frame.width as usize)
                         .checked_mul(frame.height as usize)
                         .and_then(|n| n.checked_mul(4));
-                    if frame.width > 0
-                        && frame.height > 0
-                        && expected_len == Some(frame.rgba.len())
+                    if frame.width > 0 && frame.height > 0 && expected_len == Some(frame.rgba.len())
                     {
                         let img = ColorImage::from_rgba_unmultiplied(
                             [frame.width as usize, frame.height as usize],
@@ -797,18 +772,14 @@ impl RmtDeskApp {
         }
 
         if let Some(msg) = viewer_ended_msg {
-            if self.viewer_connected {
-                let normal = matches!(
-                    msg.as_str(),
-                    "" | "已结束远程会话" | "被控方已结束共享" | "已停止本机共享" | "应用已退出"
-                );
-                self.disconnect_viewer_now(ctx, (!normal).then_some(msg));
-            } else {
-                if !msg.trim().is_empty() {
-                    self.connection_form.set_error(msg);
-                }
-                self.disconnect_viewer_now(ctx, None);
+            let normal = matches!(
+                msg.as_str(),
+                "已结束远程会话" | "被控方已结束共享" | "已停止本机共享" | "应用已退出"
+            ) || (msg.is_empty() && self.viewer_connected);
+            if !normal && !msg.trim().is_empty() {
+                self.connection_form.set_error(msg);
             }
+            self.disconnect_viewer_now(ctx);
         }
     }
 }
@@ -819,10 +790,16 @@ impl eframe::App for RmtDeskApp {
         self.poll_background(ctx);
         self.track_window_geometry(ctx);
 
+        let show_viewer =
+            self.viewer.is_some() && self.viewer_connected && self.video_texture.is_some();
+        let preparing_viewer = self.viewer.is_some() && !show_viewer;
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close_now {
             if self.tray_quit_flag.load(Ordering::SeqCst) {
                 self.allow_close_now = true;
                 self.shutdown_all();
+            } else if preparing_viewer {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.disconnect_viewer_now(ctx);
             } else if self.viewer.is_some()
                 || (self.active_host_stats.is_some()
                     && !(self.config.close_to_tray && self.tray.is_some()))
@@ -838,10 +815,17 @@ impl eframe::App for RmtDeskApp {
             }
         }
 
-        if self.viewer.is_some() {
+        if show_viewer {
             self.render_viewer_mode(ctx);
             self.render_close_confirm_modal(ctx, p);
             return;
+        }
+
+        if preparing_viewer
+            && self.viewer.is_some()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.disconnect_viewer_now(ctx);
         }
 
         let active_anim = self.active_host_stats.is_some() || self.pending_win_size.is_some();
@@ -873,11 +857,15 @@ impl eframe::App for RmtDeskApp {
                     .inner_margin(Margin::symmetric(pad, vertical_pad)),
             )
             .show(ctx, |ui| {
+                if self.close_confirm_open || self.pending_consent.is_some() {
+                    ui.disable();
+                }
                 let side_margin = ((ui.available_width() - 1040.0) * 0.5).max(0.0);
                 Frame::none()
                     .inner_margin(Margin::symmetric(side_margin, 0.0))
                     .show(ui, |ui| {
                         self.render_main_header(ui, p);
+                        self.render_host_sharing(ui, p);
                         egui::ScrollArea::vertical()
                             .id_salt(("main_scroll", self.nav_tab))
                             .auto_shrink([false, false])
@@ -889,7 +877,11 @@ impl eframe::App for RmtDeskApp {
                     });
             });
 
-        self.render_close_confirm_modal(ctx, p);
+        if self.close_confirm_open {
+            self.render_close_confirm_modal(ctx, p);
+        } else {
+            self.render_host_consent(ctx, p);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

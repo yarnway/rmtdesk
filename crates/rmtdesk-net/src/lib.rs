@@ -1,4 +1,5 @@
 pub mod abr;
+pub mod cloud;
 pub mod fec;
 pub mod file_transfer;
 mod heartbeat;
@@ -28,6 +29,14 @@ pub enum NetError {
     Rejected(String),
     #[error("signaling error: {0}")]
     Signaling(String),
+    #[error("云服务拒绝设备注册")]
+    CloudUnauthorized,
+    #[error("{0}")]
+    CloudPairForbidden(String),
+    #[error("云服务 TLS 连接校验失败: {0}")]
+    CloudTls(std::io::Error),
+    #[error("未找到在线设备")]
+    PeerOffline,
     #[error("session closed: {0}")]
     Closed(String),
 }

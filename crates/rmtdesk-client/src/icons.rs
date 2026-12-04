@@ -15,7 +15,6 @@ pub enum Icon {
     Network,
     Info,
     Copy,
-    Paste,
     Refresh,
     Eye,
     EyeOff,
@@ -192,14 +191,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.rect_stroke(front, Rounding::same(s * 0.10), stroke);
             let pts = vec![p(0.66, 0.34), p(0.66, 0.16), p(0.16, 0.16), p(0.16, 0.66), p(0.34, 0.66)];
             painter.add(egui::Shape::line(pts, stroke));
-        }
-        Icon::Paste => {
-            let body = Rect::from_min_max(p(0.18, 0.22), p(0.82, 0.88));
-            painter.rect_stroke(body, Rounding::same(s * 0.11), stroke);
-            let clip = Rect::from_min_max(p(0.34, 0.12), p(0.66, 0.28));
-            painter.rect_stroke(clip, Rounding::same(s * 0.06), stroke);
-            painter.line_segment([p(0.34, 0.52), p(0.66, 0.52)], stroke);
-            painter.line_segment([p(0.34, 0.68), p(0.58, 0.68)], stroke);
         }
         Icon::Refresh => {
             let c = p(0.50, 0.50);

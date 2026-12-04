@@ -18,18 +18,21 @@ pub struct DecodedVideoFrame {
     pub rgba: Arc<Vec<u8>>,
     pub seq: u32,
     pub decode_ms: f32,
+    pub pipeline_ms: f32,
 }
 
 struct EncodedVideoFrame {
     seq: u32,
     timestamp_ms: u64,
     data: Vec<u8>,
+    queued_at: Instant,
 }
 
 pub(crate) struct ViewerMedia {
     video_tx: SyncSender<EncodedVideoFrame>,
     video_thread: JoinHandle<()>,
     decode_error: Arc<AtomicBool>,
+    decoded_frames: Arc<AtomicU32>,
     audio: Option<(SyncSender<Vec<u8>>, JoinHandle<()>)>,
 }
 
@@ -41,6 +44,8 @@ impl ViewerMedia {
         let (video_tx, video_rx) = mpsc::sync_channel::<EncodedVideoFrame>(4);
         let decode_error = Arc::new(AtomicBool::new(false));
         let decoder_status = Arc::clone(&decode_error);
+        let decoded_frames = Arc::new(AtomicU32::new(0));
+        let decoder_count = Arc::clone(&decoded_frames);
         let (ready_tx, ready_rx) = oneshot::channel();
         let video_thread = thread::Builder::new()
             .name("rmtdesk-viewer-decode".into())
@@ -72,7 +77,9 @@ impl ViewerMedia {
                                 rgba: Arc::new(decoded.rgba.to_vec()),
                                 seq: frame.seq,
                                 decode_ms,
+                                pipeline_ms: frame.queued_at.elapsed().as_secs_f32() * 1000.0,
                             }));
+                            decoder_count.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(FfiError::NeedMoreInput) => {}
                         Err(error) => {
@@ -104,12 +111,17 @@ impl ViewerMedia {
             video_tx,
             video_thread,
             decode_error,
+            decoded_frames,
             audio,
         })
     }
 
     pub(crate) fn take_decode_error(&self) -> bool {
         self.decode_error.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn take_decoded_frames(&self) -> u32 {
+        self.decoded_frames.swap(0, Ordering::Relaxed)
     }
 
     /// A full queue drops a frame. The session requests a fresh keyframe before decoding resumes.
@@ -123,6 +135,7 @@ impl ViewerMedia {
             seq,
             timestamp_ms,
             data,
+            queued_at: Instant::now(),
         }) {
             Ok(()) => Ok(true),
             Err(TrySendError::Full(_)) => Ok(false),

@@ -9,19 +9,88 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
-use rmtdesk_proto::identity::DeviceId;
+use rmtdesk_proto::identity::{DeviceId, DeviceIdentity};
 use rmtdesk_proto::now_ms;
 use rmtdesk_proto::signaling::{
-    decode_udp_probe, encode_udp_probe, ClientToServer, OsKind, ServerToClient,
-    TransportPreference, UdpProbePacket,
+    cloud_registration_transcript, decode_udp_probe, encode_udp_probe, ClientToServer, OsKind, ServerToClient,
+    SignalingErrorCode, TransportPreference, UdpProbePacket,
 };
 
 use crate::{proxy::{connect_signaling, HttpTunnel, ProxyMode}, tcp_framing::TcpFrameReader, NetError};
+
+use crate::cloud::{connect_cloud, is_cloud_address, split_tcp, split_tls, CloudRelay, StreamRead, StreamWrite};
 
 const MAX_SIGNALING_MSG: usize = 256 * 1024;
 const SIGNALING_HEARTBEAT: Duration = Duration::from_secs(5);
 const SIGNALING_IDLE_TIMEOUT: Duration = Duration::from_secs(16);
 const SIGNALING_WRITE_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerProbeError {
+    Unreachable,
+    Unauthorized,
+    InvalidResponse,
+    Tls,
+}
+
+/// Checks device registration without replacing the application's current registration.
+pub async fn probe_server(
+    server_addr: &str,
+    auth_token: Option<String>,
+    proxy_mode: ProxyMode,
+) -> Result<(), ServerProbeError> {
+    let (mut stream, _) = tokio::time::timeout(
+        Duration::from_secs(8),
+        connect_signaling(server_addr, proxy_mode),
+    )
+    .await
+    .map_err(|_| ServerProbeError::Unreachable)?
+    .map_err(|_| ServerProbeError::Unreachable)?;
+    let _ = stream.set_nodelay(true);
+    let probe_id = rmtdesk_proto::identity::DeviceIdentity::generate().device_id();
+    write_msg(&mut stream, &register_message(probe_id, auth_token))
+        .await
+        .map_err(|_| ServerProbeError::Unreachable)?;
+    let mut reader = TcpFrameReader::new(stream, MAX_SIGNALING_MSG);
+    match tokio::time::timeout(Duration::from_secs(5), read_msg(&mut reader)).await {
+        Ok(Ok(ServerToClient::Registered { .. })) => Ok(()),
+        Ok(Ok(ServerToClient::PairError { code: SignalingErrorCode::Unauthorized, .. })) => {
+            Err(ServerProbeError::Unauthorized)
+        }
+        Ok(_) => Err(ServerProbeError::InvalidResponse),
+        Err(_) => Err(ServerProbeError::Unreachable),
+    }
+}
+
+/// Uses a non-registering proof to validate cloud credentials without interrupting a live session.
+pub async fn probe_server_with_identity(
+    server_addr: &str,
+    auth_token: Option<String>,
+    identity: &DeviceIdentity,
+    proxy: ProxyMode,
+) -> Result<(), ServerProbeError> {
+    if !is_cloud_address(server_addr) {
+        return probe_server(server_addr, auth_token, proxy).await;
+    }
+    match register_cloud(server_addr, proxy, identity, true).await {
+        Ok(_) => Ok(()),
+        Err(NetError::CloudUnauthorized) => Err(ServerProbeError::Unauthorized),
+        Err(NetError::CloudTls(_)) => Err(ServerProbeError::Tls),
+        Err(NetError::Signaling(_) | NetError::Proto(_)) => Err(ServerProbeError::InvalidResponse),
+        Err(_) => Err(ServerProbeError::Unreachable),
+    }
+}
+
+fn register_message(device_id: DeviceId, auth_token: Option<String>) -> ClientToServer {
+    ClientToServer::Register {
+        device_id,
+        os: OsKind::current(),
+        local_addrs: Vec::new(),
+        public_udp_addr: None,
+        client_version: env!("CARGO_PKG_VERSION").to_string(),
+        auth_token,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignalingStatus {
@@ -30,7 +99,8 @@ pub enum SignalingStatus {
         server_tcp: SocketAddr,
         tunnel: Option<HttpTunnel>,
         server_udp: SocketAddr,
-        observed_ip: IpAddr,
+        observed_ip: Option<IpAddr>,
+        cloud: bool,
         public_udp_addr: Option<SocketAddr>,
     },
     Reconnecting(String),
@@ -47,6 +117,7 @@ pub struct IncomingPairInfo {
     pub server_tcp: SocketAddr,
     pub tunnel: Option<HttpTunnel>,
     pub server_udp: SocketAddr,
+    pub cloud_relay: Option<CloudRelay>,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +130,7 @@ pub struct PairGrant {
     pub server_tcp: SocketAddr,
     pub tunnel: Option<HttpTunnel>,
     pub server_udp: SocketAddr,
+    pub cloud_relay: Option<CloudRelay>,
 }
 
 enum SignalCmd {
@@ -69,6 +141,14 @@ enum SignalCmd {
         pref: TransportPreference,
         reply: oneshot::Sender<Result<PairGrant, NetError>>,
     },
+}
+
+struct ConnectionOptions {
+    address: String,
+    auth_token: Option<String>,
+    device_id: DeviceId,
+    identity: Option<Arc<DeviceIdentity>>,
+    proxy: ProxyMode,
 }
 
 pub struct SignalingClient {
@@ -92,6 +172,24 @@ impl SignalingClient {
         device_id: DeviceId,
         proxy_mode: ProxyMode,
     ) -> (Self, mpsc::Receiver<IncomingPairInfo>) {
+        Self::spawn(ConnectionOptions {
+            address: server_addr, auth_token, device_id, identity: None, proxy: proxy_mode,
+        })
+    }
+
+    pub fn connect_with_identity(
+        server_addr: String,
+        auth_token: Option<String>,
+        identity: Arc<DeviceIdentity>,
+        proxy_mode: ProxyMode,
+    ) -> (Self, mpsc::Receiver<IncomingPairInfo>) {
+        Self::spawn(ConnectionOptions {
+            address: server_addr, auth_token,
+            device_id: identity.device_id(), identity: Some(identity), proxy: proxy_mode,
+        })
+    }
+
+    fn spawn(options: ConnectionOptions) -> (Self, mpsc::Receiver<IncomingPairInfo>) {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SignalCmd>(32);
         let (incoming_tx, incoming_rx) = mpsc::channel::<IncomingPairInfo>(16);
         let (status_tx, status_rx) = watch::channel(SignalingStatus::Connecting);
@@ -102,7 +200,7 @@ impl SignalingClient {
                 biased;
                 _ = shutdown_rx.wait_for(|&stop| stop) => {}
                 _ = run_signaling_loop(
-                    server_addr, proxy_mode, auth_token, device_id, cmd_rx, incoming_tx, status_tx.clone(),
+                    options, cmd_rx, incoming_tx, status_tx.clone(),
                 ) => {}
             }
             let _ = status_tx.send(SignalingStatus::Disconnected);
@@ -127,8 +225,8 @@ impl SignalingClient {
     ) -> Result<PairGrant, NetError> {
         let session_id = rand::rngs::OsRng.next_u64().max(1);
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(SignalCmd::Pair {
+        let grant = tokio::time::timeout(Duration::from_secs(12), async {
+            self.cmd_tx.send(SignalCmd::Pair {
                 session_id,
                 target,
                 viewer_endpoints,
@@ -137,10 +235,12 @@ impl SignalingClient {
             })
             .await
             .map_err(|_| NetError::Signaling("信令服务未运行".into()))?;
-        tokio::time::timeout(Duration::from_secs(12), rx)
-            .await
-            .map_err(|_| NetError::Timeout)?
-            .map_err(|_| NetError::Signaling("信令连接中断".into()))?
+            rx.await.map_err(|_| NetError::Signaling("信令连接中断".into()))?
+        }).await.map_err(|_| NetError::Timeout)??;
+        if grant.target_device_id != target {
+            return Err(NetError::Rejected("配对响应与目标设备不一致".into()));
+        }
+        Ok(grant)
     }
 
     pub fn shutdown(&self) {
@@ -247,7 +347,10 @@ async fn write_msg<W: AsyncWriteExt + Unpin>(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let payload_len = (frame.len() - 4) as u32;
     frame[..4].copy_from_slice(&payload_len.to_be_bytes());
-    tokio::time::timeout(SIGNALING_WRITE_TIMEOUT, w.write_all(&frame))
+    tokio::time::timeout(SIGNALING_WRITE_TIMEOUT, async {
+        w.write_all(&frame).await?;
+        w.flush().await
+    })
         .await
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
 }
@@ -262,28 +365,103 @@ async fn read_msg<R: tokio::io::AsyncRead + Unpin>(
     )?)
 }
 
+struct Registration {
+    reader: TcpFrameReader<StreamRead>,
+    writer: StreamWrite,
+    resolved: SocketAddr,
+    server_udp: SocketAddr,
+    observed_ip: Option<IpAddr>,
+    tunnel: Option<HttpTunnel>,
+}
+
+async fn register_cloud(
+    address: &str,
+    proxy: ProxyMode,
+    identity: &DeviceIdentity,
+    probe_only: bool,
+) -> Result<Registration, NetError> {
+    let (stream, resolved) = tokio::time::timeout(
+        Duration::from_secs(14), connect_cloud(address, proxy),
+    ).await.map_err(|_| NetError::Timeout)??;
+    let (reader, mut writer) = split_tls(stream);
+    let mut reader = TcpFrameReader::new(reader, MAX_SIGNALING_MSG);
+    let public_key = identity.public_key_bytes();
+    write_msg(&mut writer, &ClientToServer::CloudRegister {
+        public_key,
+        os: OsKind::current(),
+        probe_only,
+    }).await?;
+    let response = tokio::time::timeout(Duration::from_secs(6), read_msg(&mut reader))
+        .await.map_err(|_| NetError::Timeout)??;
+    let ServerToClient::CloudChallenge { nonce } = response else {
+        return Err(NetError::Signaling("云服务协议响应无效".into()));
+    };
+    let signature = identity.sign(&cloud_registration_transcript(&public_key, &nonce, probe_only));
+    write_msg(&mut writer, &ClientToServer::CloudProof { signature: signature.to_vec() }).await?;
+    match tokio::time::timeout(Duration::from_secs(6), read_msg(&mut reader))
+        .await.map_err(|_| NetError::Timeout)??
+    {
+        ServerToClient::CloudRegistered => Ok(Registration {
+            reader, writer, resolved,
+            server_udp: SocketAddr::new(resolved.ip(), 0),
+            observed_ip: None,
+            tunnel: None,
+        }),
+        ServerToClient::PairError { code: SignalingErrorCode::Unauthorized, .. } => Err(NetError::CloudUnauthorized),
+        _ => Err(NetError::Signaling("云服务协议响应无效".into())),
+    }
+}
+
+async fn register_legacy(options: &ConnectionOptions) -> Result<Registration, NetError> {
+    let (stream, tunnel) = tokio::time::timeout(
+        Duration::from_secs(6), connect_signaling(&options.address, options.proxy),
+    ).await.map_err(|_| NetError::Signaling("连接信令服务器超时".into()))??;
+    let resolved = stream.peer_addr()?;
+    let _ = stream.set_nodelay(true);
+    let (reader, mut writer) = split_tcp(stream);
+    let mut reader = TcpFrameReader::new(reader, MAX_SIGNALING_MSG);
+    write_msg(&mut writer, &register_message(options.device_id, options.auth_token.clone())).await?;
+    match tokio::time::timeout(Duration::from_secs(6), read_msg(&mut reader))
+        .await.map_err(|_| NetError::Timeout)??
+    {
+        ServerToClient::Registered { observed_tcp_ip, udp_relay_port, .. } => Ok(Registration {
+            reader, writer, resolved, tunnel,
+            server_udp: SocketAddr::new(resolved.ip(), udp_relay_port),
+            observed_ip: Some(observed_tcp_ip),
+        }),
+        ServerToClient::PairError { message, .. } => Err(NetError::Signaling(message)),
+        _ => Err(NetError::Signaling("服务返回了意外的注册响应".into())),
+    }
+}
+
 async fn run_signaling_loop(
-    server_addr: String,
-    proxy_mode: ProxyMode,
-    auth_token: Option<String>,
-    device_id: DeviceId,
+    options: ConnectionOptions,
     mut cmd_rx: mpsc::Receiver<SignalCmd>,
     incoming_tx: mpsc::Sender<IncomingPairInfo>,
     status_tx: watch::Sender<SignalingStatus>,
 ) {
     let mut backoff_ms = 600u64;
+    let cloud = is_cloud_address(&options.address);
+    let device_id = options.device_id;
 
     loop {
         let _ = status_tx.send(SignalingStatus::Connecting);
-        let (stream, tunnel) =
-            match tokio::time::timeout(Duration::from_secs(6), connect_signaling(&server_addr, proxy_mode))
-                .await
-            {
-                Ok(Ok(stream)) => stream,
-                result => {
-                    let reason = match result {
-                        Ok(Err(error)) => format!("连接信令服务器失败: {error}"),
-                        _ => "连接信令服务器超时".into(),
+        let registration = if cloud {
+            match &options.identity {
+                Some(identity) => register_cloud(&options.address, options.proxy, identity, false).await,
+                None => Err(NetError::CloudUnauthorized),
+            }
+        } else {
+            register_legacy(&options).await
+        };
+        let Registration { mut reader, mut writer, resolved, observed_ip, tunnel, server_udp } =
+            match registration {
+                Ok(registered) => registered,
+                Err(error) => {
+                    let reason = match &error {
+                        NetError::Signaling(message) => message.clone(),
+                        NetError::Io(error) => format!("连接信令服务器失败: {error}"),
+                        _ => error.to_string(),
                     };
                     let _ = status_tx.send(SignalingStatus::Reconnecting(reason));
                     if wait_or_shutdown(&mut cmd_rx, backoff_ms).await {
@@ -293,60 +471,7 @@ async fn run_signaling_loop(
                     continue;
                 }
             };
-        let Ok(resolved) = stream.peer_addr() else {
-            if wait_or_shutdown(&mut cmd_rx, backoff_ms).await {
-                break;
-            }
-            backoff_ms = (backoff_ms * 2).min(10_000);
-            continue;
-        };
-        let _ = stream.set_nodelay(true);
-        let (read_half, mut writer) = stream.into_split();
-        let mut reader = TcpFrameReader::new(read_half, MAX_SIGNALING_MSG);
-
-        let reg = ClientToServer::Register {
-            device_id,
-            os: OsKind::current(),
-            local_addrs: Vec::new(),
-            public_udp_addr: None,
-            client_version: env!("CARGO_PKG_VERSION").to_string(),
-            auth_token: auth_token.clone(),
-        };
-        if write_msg(&mut writer, &reg).await.is_err() {
-            if wait_or_shutdown(&mut cmd_rx, backoff_ms).await {
-                break;
-            }
-            backoff_ms = (backoff_ms * 2).min(10_000);
-            continue;
-        }
-
-        let (observed_ip, server_udp) =
-            match tokio::time::timeout(Duration::from_secs(6), read_msg(&mut reader)).await {
-                Ok(Ok(ServerToClient::Registered {
-                    observed_tcp_ip,
-                    udp_relay_port,
-                    ..
-                })) => {
-                    let udp_addr = SocketAddr::new(resolved.ip(), udp_relay_port);
-                    (observed_tcp_ip, udp_addr)
-                }
-                Ok(Ok(ServerToClient::PairError { message, .. })) => {
-                    let _ = status_tx.send(SignalingStatus::Reconnecting(message));
-                    if wait_or_shutdown(&mut cmd_rx, 5000).await {
-                        break;
-                    }
-                    continue;
-                }
-                _ => {
-                    if wait_or_shutdown(&mut cmd_rx, backoff_ms).await {
-                        break;
-                    }
-                    backoff_ms = (backoff_ms * 2).min(10_000);
-                    continue;
-                }
-            };
-
-        let udp_endpoints = if tunnel.is_none() {
+        let udp_endpoints = if !cloud && tunnel.is_none() {
             prepare_udp_endpoints(server_udp).await.ok()
         } else {
             None
@@ -381,6 +506,7 @@ async fn run_signaling_loop(
             tunnel: tunnel.clone(),
             server_udp,
             observed_ip,
+            cloud,
             public_udp_addr: public_udp,
         });
 
@@ -413,8 +539,8 @@ async fn run_signaling_loop(
                             let req = ClientToServer::PairRequest {
                                 session_id,
                                 target_device_id: target,
-                                viewer_endpoints,
-                                transport_pref: if tunnel.is_some() { TransportPreference::TcpRelayOnly } else { pref },
+                                viewer_endpoints: if cloud { Vec::new() } else { viewer_endpoints },
+                                transport_pref: if cloud || tunnel.is_some() { TransportPreference::TcpRelayOnly } else { pref },
                             };
                             if write_msg(&mut writer, &req).await.is_err() {
                                 if let Some(tx) = pending_pairs.remove(&session_id) {
@@ -431,7 +557,7 @@ async fn run_signaling_loop(
                     }
                     match msg {
                         Ok(ServerToClient::Pong { .. }) => {}
-                        Ok(ServerToClient::IncomingPair { session_id, from_device_id, peer_os, peer_endpoints, transport_pref }) => {
+                        Ok(ServerToClient::IncomingPair { session_id, from_device_id, peer_os, peer_endpoints, transport_pref }) if !cloud => {
                             let _ = incoming_tx.try_send(IncomingPairInfo {
                                 session_id,
                                 from_device_id,
@@ -441,9 +567,10 @@ async fn run_signaling_loop(
                                 server_tcp: resolved,
                                 tunnel: tunnel.clone(),
                                 server_udp,
+                                cloud_relay: None,
                             });
                         }
-                        Ok(ServerToClient::PairReady { session_id, target_device_id, peer_os, peer_endpoints, transport_pref }) => {
+                        Ok(ServerToClient::PairReady { session_id, target_device_id, peer_os, peer_endpoints, transport_pref }) if !cloud => {
                             if let Some(tx) = pending_pairs.remove(&session_id) {
                                 let _ = tx.send(Ok(PairGrant {
                                     session_id,
@@ -454,12 +581,38 @@ async fn run_signaling_loop(
                                     server_tcp: resolved,
                                     tunnel: tunnel.clone(),
                                     server_udp,
+                                    cloud_relay: None,
                                 }));
                             }
                         }
-                        Ok(ServerToClient::PairError { session_id, message, .. }) => {
+                        Ok(ServerToClient::CloudIncomingPair { session_id, from_device_id, peer_os, ticket }) if cloud => {
+                            let _ = incoming_tx.try_send(IncomingPairInfo {
+                                session_id, from_device_id, peer_os,
+                                peer_endpoints: Vec::new(),
+                                transport_pref: TransportPreference::TcpRelayOnly,
+                                server_tcp: resolved, server_udp, tunnel: None,
+                                cloud_relay: Some(CloudRelay { address: options.address.clone(), proxy: options.proxy, ticket }),
+                            });
+                        }
+                        Ok(ServerToClient::CloudPairReady { session_id, target_device_id, peer_os, ticket }) if cloud => {
                             if let Some(tx) = pending_pairs.remove(&session_id) {
-                                let _ = tx.send(Err(NetError::Signaling(message)));
+                                let _ = tx.send(Ok(PairGrant {
+                                    session_id, target_device_id, peer_os,
+                                    peer_endpoints: Vec::new(),
+                                    transport_pref: TransportPreference::TcpRelayOnly,
+                                    server_tcp: resolved, server_udp, tunnel: None,
+                                    cloud_relay: Some(CloudRelay { address: options.address.clone(), proxy: options.proxy, ticket }),
+                                }));
+                            }
+                        }
+                        Ok(ServerToClient::PairError { session_id, code, message }) => {
+                            if let Some(tx) = pending_pairs.remove(&session_id) {
+                                let error = match code {
+                                    SignalingErrorCode::PeerOffline => NetError::PeerOffline,
+                                    SignalingErrorCode::Unauthorized if cloud => NetError::CloudPairForbidden(message),
+                                    _ => NetError::Signaling(message),
+                                };
+                                let _ = tx.send(Err(error));
                             }
                         }
                         Ok(_) => {}
@@ -516,6 +669,54 @@ async fn wait_or_shutdown(cmd_rx: &mut mpsc::Receiver<SignalCmd>, delay_ms: u64)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rmtdesk_proto::identity::DeviceIdentity;
+    use rmtdesk_server::{start_server, ServerConfig};
+
+    #[tokio::test]
+    async fn checks_shared_service_token_without_replacing_a_live_device() {
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let mut server = start_server(ServerConfig {
+            tcp_bind: bind,
+            udp_bind: bind,
+            auth_token: Some("shared-service-test".into()),
+        })
+        .await
+        .unwrap();
+        let address = server.tcp_addr.to_string();
+        let host_id = DeviceIdentity::generate().device_id();
+        let viewer_id = DeviceIdentity::generate().device_id();
+        let token = Some("shared-service-test".to_string());
+        let (host, mut incoming) = SignalingClient::connect(address.clone(), token.clone(), host_id);
+        let (viewer, _incoming) = SignalingClient::connect(address.clone(), token.clone(), viewer_id);
+        for client in [&host, &viewer] {
+            let mut status = client.subscribe_status();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                status.wait_for(|status| matches!(status, SignalingStatus::Online { .. })),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+
+        assert_eq!(
+            probe_server(&address, Some("wrong-token".into()), ProxyMode::Direct).await,
+            Err(ServerProbeError::Unauthorized)
+        );
+        assert_eq!(probe_server(&address, token, ProxyMode::Direct).await, Ok(()));
+        let grant = viewer
+            .request_pair(host_id, Vec::new(), TransportPreference::TcpRelayOnly)
+            .await
+            .unwrap();
+        assert_eq!(incoming.recv().await.unwrap().session_id, grant.session_id);
+
+        let missing = DeviceIdentity::generate().device_id();
+        assert!(matches!(
+            viewer.request_pair(missing, Vec::new(), TransportPreference::TcpRelayOnly).await,
+            Err(NetError::PeerOffline)
+        ));
+        server.shutdown();
+    }
 
     #[tokio::test]
     async fn explicit_relay_routes_skip_udp_reflector_discovery() {

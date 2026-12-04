@@ -5,6 +5,21 @@ use serde::{Deserialize, Serialize};
 use crate::identity::DeviceId;
 
 pub const DEFAULT_SERVER_PORT: u16 = 21116;
+pub const CLOUD_SERVER_PORT: u16 = 443;
+pub const CLOUD_ALPN: &[u8] = b"rmtdesk-cloud/1";
+
+/// Domain separation prevents a cloud registration challenge from being reused as a session signature.
+pub fn cloud_registration_transcript(
+    public_key: &[u8; 32],
+    challenge: &[u8; 32],
+    probe_only: bool,
+) -> Vec<u8> {
+    let mut transcript = b"RMTDesk cloud registration v1\0".to_vec();
+    transcript.extend_from_slice(public_key);
+    transcript.extend_from_slice(challenge);
+    transcript.push(u8::from(probe_only));
+    transcript
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OsKind {
@@ -110,6 +125,18 @@ pub enum ClientToServer {
     Ping {
         ts_ms: u64,
     },
+    CloudRegister {
+        public_key: [u8; 32],
+        os: OsKind,
+        probe_only: bool,
+    },
+    CloudProof {
+        signature: Vec<u8>,
+    },
+    CloudRelayBind {
+        session_id: u64,
+        ticket: [u8; 32],
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +170,22 @@ pub enum ServerToClient {
     },
     Pong {
         ts_ms: u64,
+    },
+    CloudChallenge {
+        nonce: [u8; 32],
+    },
+    CloudRegistered,
+    CloudIncomingPair {
+        session_id: u64,
+        from_device_id: DeviceId,
+        peer_os: OsKind,
+        ticket: [u8; 32],
+    },
+    CloudPairReady {
+        session_id: u64,
+        target_device_id: DeviceId,
+        peer_os: OsKind,
+        ticket: [u8; 32],
     },
 }
 

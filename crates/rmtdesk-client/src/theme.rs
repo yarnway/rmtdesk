@@ -3,7 +3,7 @@ use eframe::egui::{
     Response, RichText, Rounding, Sense, Shadow, Stroke, TextEdit, TextStyle, Ui, Vec2,
 };
 
-use crate::icons::{draw_icon, paint_brand_mark, paint_icon, Icon};
+use crate::icons::{paint_brand_mark, paint_icon, Icon};
 
 /// Unified design tokens: Midnight Slate & Cobalt (Dark) / Porcelain Cloud & Sapphire (Light).
 #[derive(Debug, Clone, Copy)]
@@ -366,58 +366,6 @@ pub fn icon_close_button(ui: &mut Ui, p: Palette, a11y_label: &str) -> Response 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-pub fn page_header(
-    ui: &mut Ui,
-    p: Palette,
-    title: &str,
-    subtitle: Option<&str>,
-    notice: Option<(&str, bool)>,
-) {
-    let compact = ui.ctx().screen_rect().height() < 500.0;
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(title)
-                    .size(if compact { 23.0 } else { 27.0 })
-                    .strong()
-                    .color(p.text_primary),
-            );
-            if let Some((message, is_error)) = notice {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (bg, fg) = if is_error {
-                        (p.danger_soft_bg, p.danger_text)
-                    } else {
-                        (p.track_bg, p.text_secondary)
-                    };
-                    Frame::none()
-                        .fill(bg)
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::symmetric(8.0, 4.0))
-                        .show(ui, |ui| {
-                            ui.set_max_width(ui.available_width().min(340.0));
-                            ui.horizontal(|ui| {
-                                draw_icon(ui, Icon::Info, 12.0, fg);
-                                ui.add(
-                                    egui::Label::new(RichText::new(message).size(12.0).color(fg))
-                                        .truncate(),
-                                );
-                            });
-                        })
-                        .response
-                        .on_hover_text(message);
-                });
-            }
-        });
-        if let Some(subtitle) = subtitle {
-            ui.label(RichText::new(subtitle).size(13.5).color(p.text_secondary));
-        }
-    });
-    if !compact {
-        ui.add_space(4.0);
-    }
-}
-
 /// Refined section header featuring a rounded tinted vector icon tile + title + optional subtitle.
 pub fn card_header(ui: &mut Ui, p: Palette, icon: Icon, title: &str, subtitle: Option<&str>) {
     ui.horizontal(|ui| {
@@ -710,22 +658,6 @@ pub fn status_pill(ui: &mut Ui, dot: Color32, text: &str, bg: Color32, fg: Color
 }
 
 /// Subtle informational capability chip with vector icon (e.g. E2EE encrypted badge).
-pub fn icon_badge(ui: &mut Ui, icon: Icon, text: &str, bg: Color32, fg: Color32) {
-    Frame::none()
-        .fill(bg)
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::symmetric(8.0, 3.0))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let (ir, _) = ui.allocate_exact_size(Vec2::splat(11.5), Sense::hover());
-                paint_icon(ui.painter(), ir, icon, fg);
-                ui.label(RichText::new(text).color(fg).size(11.0));
-            });
-        });
-}
-
-/// Smooth animated capsule toggle switch.
 pub fn toggle_switch(ui: &mut Ui, p: Palette, on: &mut bool) -> Response {
     let desired = Vec2::new(38.0, 21.0);
     let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());

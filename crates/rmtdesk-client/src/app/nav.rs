@@ -1,3 +1,4 @@
+use super::session_ui::{connection_error, session_heading, session_modal};
 use super::*;
 
 impl RmtDeskApp {
@@ -54,6 +55,9 @@ impl RmtDeskApp {
         egui::TopBottomPanel::top("compact_top_nav")
             .frame(frame)
             .show(ctx, |ui| {
+                if self.close_confirm_open || self.pending_consent.is_some() {
+                    ui.disable();
+                }
                 ui.horizontal_wrapped(|ui| {
                     self.render_nav_brand(ui, p, 16.0);
                     for (tab, icon, label) in [
@@ -68,7 +72,13 @@ impl RmtDeskApp {
                             text!(self.config.language, MyDevices),
                         ),
                     ] {
-                        if icon_pill_button(ui, p, icon, label, self.nav_tab == tab).clicked() {
+                        if ui
+                            .add_enabled_ui(self.viewer.is_none(), |ui| {
+                                icon_pill_button(ui, p, icon, label, self.nav_tab == tab)
+                            })
+                            .inner
+                            .clicked()
+                        {
                             self.nav_tab = tab;
                         }
                     }
@@ -77,7 +87,12 @@ impl RmtDeskApp {
         egui::TopBottomPanel::bottom("compact_bottom_nav")
             .frame(frame)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| self.render_secondary_nav(ui, p, false));
+                if self.close_confirm_open || self.pending_consent.is_some() {
+                    ui.disable();
+                }
+                ui.add_enabled_ui(self.viewer.is_none(), |ui| {
+                    ui.horizontal(|ui| self.render_secondary_nav(ui, p, false));
+                });
             });
     }
 
@@ -92,6 +107,9 @@ impl RmtDeskApp {
                     .inner_margin(Margin::symmetric(14.0, 20.0)),
             )
             .show(ctx, |ui| {
+                if self.close_confirm_open || self.pending_consent.is_some() {
+                    ui.disable();
+                }
                 self.render_nav_brand(ui, p, 19.0);
                 ui.add_space(18.0);
                 for (tab, icon, label) in [
@@ -106,7 +124,11 @@ impl RmtDeskApp {
                         text!(self.config.language, MyDevices),
                     ),
                 ] {
-                    if nav_item_button(ui, p, icon, label, self.nav_tab == tab, false, 168.0)
+                    if ui
+                        .add_enabled_ui(self.viewer.is_none(), |ui| {
+                            nav_item_button(ui, p, icon, label, self.nav_tab == tab, false, 168.0)
+                        })
+                        .inner
                         .clicked()
                     {
                         self.nav_tab = tab;
@@ -124,7 +146,9 @@ impl RmtDeskApp {
                         .layout(Layout::top_down(Align::LEFT)),
                     |ui| {
                         hairline_divider(ui, p.hairline);
-                        self.render_secondary_nav(ui, p, true);
+                        ui.add_enabled_ui(self.viewer.is_none(), |ui| {
+                            self.render_secondary_nav(ui, p, true);
+                        });
                     },
                 );
             });
@@ -170,119 +194,103 @@ impl RmtDeskApp {
         }
     }
 
-    pub(super) fn render_main_header(&self, ui: &mut egui::Ui, p: Palette) {
+    pub(super) fn render_main_header(&mut self, ui: &mut egui::Ui, p: Palette) {
         let language = self.config.language;
-        let (title, subtitle) = match self.nav_tab {
-            NavTab::Remote => (
-                text!(language, RemoteAccess),
-                Some(text!(language, HomeSubtitle)),
-            ),
-            NavTab::Devices => (
-                text!(language, MyDevices),
-                Some(text!(language, DeviceListSubtitle)),
-            ),
-            NavTab::Settings => (text!(language, Settings), None),
+        let title = match self.nav_tab {
+            NavTab::Remote => text!(language, RemoteAccess),
+            NavTab::Devices => text!(language, MyDevices),
+            NavTab::Settings => text!(language, Settings),
         };
-        let notice = self
+        let compact = ui.ctx().screen_rect().height() < 500.0;
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 32.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                if self.nav_tab == NavTab::Remote {
+                    self.render_service_button(ui, p);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(title)
+                            .size(if compact { 22.0 } else { 26.0 })
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                });
+            },
+        );
+        if let Some(notice) = self
             .notice
             .as_ref()
             .filter(|notice| Instant::now() < notice.expires_at)
-            .map(|notice| (peer_notice(language, &notice.message), notice.is_error));
-        page_header(
-            ui,
-            p,
-            title,
-            subtitle,
-            notice
-                .as_ref()
-                .map(|(message, error)| (message.as_ref(), *error)),
-        );
+        {
+            connection_error(ui, p, &peer_notice(language, &notice.message));
+        }
+        ui.add_space(if compact { 5.0 } else { 9.0 });
     }
 
     pub(super) fn render_close_confirm_modal(&mut self, ctx: &egui::Context, p: Palette) {
-        let language = self.config.language;
         if !self.close_confirm_open {
             return;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.close_confirm_open = false;
             return;
         }
-        egui::Area::new(egui::Id::new("close_confirm_backdrop"))
-            .fixed_pos(egui::pos2(0.0, 0.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                ui.painter().rect_filled(
-                    ctx.screen_rect(),
-                    Rounding::ZERO,
-                    Color32::from_rgba_unmultiplied(5, 9, 15, 176),
-                );
-                ui.allocate_rect(ctx.screen_rect(), Sense::click());
-            });
+        let language = self.config.language;
+        let viewer = self.viewer.is_some();
+        let detail = (!viewer).then(|| text!(language, HostSessionActive));
+        let end_label = if viewer {
+            text!(language, DisconnectAndReturn)
+        } else {
+            text!(language, DisconnectAndQuit)
+        };
 
-        egui::Window::new(text!(language, SessionInProgress))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                ui.set_min_width(330.0);
-                if self.viewer.is_some() {
-                    ui.label(
-                        RichText::new(text!(language, SessionExitPrompt))
-                            .size(13.5)
-                            .color(p.text_primary),
-                    );
-                    ui.add_space(16.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if self.config.close_to_tray
-                            && primary_button(
-                                ui,
-                                p,
-                                None,
-                                text!(language, DisconnectAndHide),
-                                Vec2::new(146.0, 34.0),
-                            )
-                            .clicked()
-                        {
-                            self.close_confirm_open = false;
-                            self.disconnect_viewer_now(ctx, None);
+        session_modal(ctx, "session_close_confirm", p, |ui| {
+            session_heading(
+                ui,
+                p,
+                Icon::Remote,
+                text!(language, SessionEndQuestion),
+                detail,
+            );
+            ui.add_space(10.0);
+            hairline_divider(ui, p.hairline);
+            ui.add_space(4.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 34.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if danger_button(ui, p, end_label, 34.0).clicked() {
+                        if viewer {
+                            self.disconnect_viewer_now(ctx);
+                        } else {
+                            self.request_full_exit(ctx);
+                        }
+                    }
+                    if secondary_button(ui, p, text!(language, SessionContinue), 34.0).clicked() {
+                        self.close_confirm_open = false;
+                    }
+                },
+            );
+            if viewer {
+                let hide = self.config.close_to_tray && self.tray.is_some();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if hide {
+                        text!(language, DisconnectAndHide)
+                    } else {
+                        text!(language, DisconnectAndQuit)
+                    };
+                    if ui.link(RichText::new(label).size(12.0)).clicked() {
+                        if hide {
+                            self.disconnect_viewer_now(ctx);
                             let _ = window_set_visible(MAIN_WIN_TITLE, false);
-                        }
-                        if danger_button(ui, p, text!(language, DisconnectAndReturn), 34.0)
-                            .clicked()
-                        {
-                            self.close_confirm_open = false;
-                            self.disconnect_viewer_now(ctx, None);
-                        }
-                        if !self.config.close_to_tray
-                            && danger_button(ui, p, text!(language, DisconnectAndQuit), 34.0)
-                                .clicked()
-                        {
+                        } else {
                             self.request_full_exit(ctx);
                         }
-                        if secondary_button(ui, p, text!(language, Cancel), 34.0).clicked() {
-                            self.close_confirm_open = false;
-                        }
-                    });
-                } else {
-                    ui.label(
-                        RichText::new(text!(language, HostSessionActive))
-                            .size(13.5)
-                            .color(p.text_primary),
-                    );
-                    ui.add_space(16.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if danger_button(ui, p, text!(language, DisconnectAndQuit), 34.0)
-                            .clicked()
-                        {
-                            self.request_full_exit(ctx);
-                        }
-                        if secondary_button(ui, p, text!(language, Cancel), 34.0).clicked() {
-                            self.close_confirm_open = false;
-                        }
-                    });
-                }
-            });
+                    }
+                });
+            }
+        });
     }
 }

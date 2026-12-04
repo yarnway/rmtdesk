@@ -7,18 +7,22 @@ use tracing::info;
 use rmtdesk_ffi::platform::computer_name;
 use rmtdesk_proto::crypto::{build_handshake_transcript, EphemeralKeyPair, SessionCipher};
 use rmtdesk_proto::identity::{verify_device_signature, DeviceId, DeviceIdentity};
-use rmtdesk_proto::invite::{AuthGrantKind, InviteManager, ReconnectGrant};
+use rmtdesk_proto::invite::{AuthGrantKind, InviteError, InviteManager, ReconnectGrant};
 use rmtdesk_proto::session::{HandshakeMsg, MonitorInfo, QualityPreset, SessionMsg};
 use rmtdesk_proto::signaling::{ActiveTransportKind, OsKind, TransportPreference};
 
 use crate::signaling_client::{prepare_session_udp, IncomingPairInfo, SignalingClient};
-use crate::transport::{establish_peer_link, EncryptedTransport, PeerLinkParams};
+use crate::transport::{
+    establish_cloud_peer_link, establish_peer_link, EncryptedTransport, PeerLinkParams,
+};
 use crate::NetError;
 
 use super::display::enumerate_source_monitors;
 use super::host::HostEvent;
 use super::local_video_quality;
-use super::viewer::{cancellable, AttemptOutcome, ViewerAttemptParams, ViewerCmd, ViewerPhase};
+use super::viewer::{
+    cancellable, AttemptOutcome, ViewerAttemptParams, ViewerCmd, ViewerConnectStage, ViewerPhase,
+};
 
 pub(super) struct HostAuthSuccess {
     pub transport_kind: ActiveTransportKind,
@@ -37,19 +41,22 @@ pub(super) async fn host_handshake_and_auth(
     capture_source: super::display::CaptureSource,
     event_tx: &mpsc::Sender<HostEvent>,
 ) -> Result<HostAuthSuccess, NetError> {
-    let (udp_sock, _local_eps, _pub) =
-        prepare_session_udp(pair.server_udp, pair.transport_pref).await?;
-    let mut raw_link = establish_peer_link(PeerLinkParams {
-        session_id: pair.session_id,
-        is_host: true,
-        pref: pair.transport_pref,
-        local_udp_socket: udp_sock,
-        peer_endpoints: &pair.peer_endpoints,
-        server_tcp: pair.server_tcp,
-        tunnel: pair.tunnel.as_ref(),
-        server_udp: pair.server_udp,
-    })
-    .await?;
+    let mut raw_link = if let Some(relay) = &pair.cloud_relay {
+        establish_cloud_peer_link(pair.session_id, relay).await?
+    } else {
+        let (udp_sock, _, _) = prepare_session_udp(pair.server_udp, pair.transport_pref).await?;
+        establish_peer_link(PeerLinkParams {
+            session_id: pair.session_id,
+            is_host: true,
+            pref: pair.transport_pref,
+            local_udp_socket: udp_sock,
+            peer_endpoints: &pair.peer_endpoints,
+            server_tcp: pair.server_tcp,
+            tunnel: pair.tunnel.as_ref(),
+            server_udp: pair.server_udp,
+        })
+        .await?
+    };
 
     // 1. Cryptographic E2E Handshake (Ed25519 identity proof + X25519 ECDH)
     let client_hello = raw_link.recv_handshake().await?;
@@ -118,19 +125,17 @@ pub(super) async fn host_handshake_and_auth(
     let auth_result: Result<(AuthGrantKind, Option<ReconnectGrant>), (String, bool)> = {
         let mut inv = invites.lock().await;
         if let Some(ref tok) = reconnect_token_in {
-            if let Some(rg) = inv.verify_reconnect_token(tok) {
+            if let Some(rg) = inv.verify_reconnect_token(pair.from_device_id, tok) {
                 info!("seamless reconnect token verified, resuming session immediately");
                 Ok((AuthGrantKind::ReconnectToken, Some(rg)))
             } else {
-                Err((
-                    "重连会话已过期，请重新输入验证码连接".to_string(),
-                    false,
-                ))
+                Err(("重连会话已过期，请重新输入验证码连接".to_string(), false))
             }
         } else {
-            match inv.verify_and_consume(&submitted_code) {
+            let verified_cloud_peer = pair.cloud_relay.as_ref().map(|_| pair.from_device_id);
+            match inv.verify_and_consume_from(&submitted_code, verified_cloud_peer) {
                 Ok(kind) => Ok((kind, None)),
-                Err(e) => Err((e.to_string(), true)),
+                Err(e) => Err((e.to_string(), e != InviteError::RateLimited)),
             }
         }
     };
@@ -220,12 +225,13 @@ pub(super) async fn viewer_handshake_and_auth(
     let mut quality = params.quality;
     let mut host_name = params.host_name.clone();
 
-    let (server_udp, initial_tunnel) = match signaling.status() {
+    let (server_udp, initial_tunnel, cloud) = match signaling.status() {
         crate::signaling_client::SignalingStatus::Online {
             tunnel,
             server_udp,
+            cloud,
             ..
-        } => (server_udp, tunnel),
+        } => (server_udp, tunnel, cloud),
         _ => {
             return Err(drop_or_fatal(
                 reconnect_token_in,
@@ -240,14 +246,16 @@ pub(super) async fn viewer_handshake_and_auth(
         }
     };
 
-    let transport_pref = if initial_tunnel.is_some() {
+    let transport_pref = if cloud || initial_tunnel.is_some() {
         TransportPreference::TcpRelayOnly
     } else {
         params.transport_pref
     };
-    let (udp_sock, local_eps, _pub) =
+    let (udp_sock, local_eps) = if cloud {
+        (None, Vec::new())
+    } else {
         match cancellable(prepare_session_udp(server_udp, transport_pref), cmd_rx).await {
-            Some(Ok(v)) => v,
+            Some(Ok((socket, endpoints, _))) => (Some(socket), endpoints),
             Some(Err(e)) => {
                 return Err(drop_or_fatal(
                     reconnect_token_in,
@@ -257,10 +265,11 @@ pub(super) async fn viewer_handshake_and_auth(
                 ))
             }
             None => return Err(AttemptOutcome::UserOrPeerEnded("已取消连接".into())),
-        };
+        }
+    };
 
     if reconnect_token_in.is_none() {
-        let _ = phase_tx.send(ViewerPhase::Connecting("正在与信令服务协商连接路径…".into()));
+        let _ = phase_tx.send(ViewerPhase::Connecting(ViewerConnectStage::Locating));
     }
     let grant = match cancellable(
         signaling.request_pair(target_id, local_eps, transport_pref),
@@ -270,6 +279,12 @@ pub(super) async fn viewer_handshake_and_auth(
     {
         Some(Ok(g)) => g,
         None => return Err(AttemptOutcome::UserOrPeerEnded("已取消连接".into())),
+        Some(Err(NetError::CloudPairForbidden(reason))) => {
+            return Err(AttemptOutcome::FatalError(reason));
+        }
+        Some(Err(NetError::PeerOffline)) if reconnect_token_in.is_none() => {
+            return Err(AttemptOutcome::PeerOffline);
+        }
         Some(Err(e)) => {
             return Err(drop_or_fatal(
                 reconnect_token_in,
@@ -281,19 +296,26 @@ pub(super) async fn viewer_handshake_and_auth(
     };
 
     if reconnect_token_in.is_none() {
-        let _ = phase_tx.send(ViewerPhase::Connecting("正在建立加密连接…".into()));
+        let _ = phase_tx.send(ViewerPhase::Connecting(ViewerConnectStage::Securing));
     }
     let mut raw_link = match cancellable(
-        establish_peer_link(PeerLinkParams {
-            session_id: grant.session_id,
-            is_host: false,
-            pref: grant.transport_pref,
-            local_udp_socket: udp_sock,
-            peer_endpoints: &grant.peer_endpoints,
-            server_tcp: grant.server_tcp,
-            tunnel: grant.tunnel.as_ref(),
-            server_udp: grant.server_udp,
-        }),
+        async {
+            if let Some(relay) = &grant.cloud_relay {
+                return establish_cloud_peer_link(grant.session_id, relay).await;
+            }
+            let socket = udp_sock.ok_or_else(|| NetError::Signaling("云中继授权缺失".into()))?;
+            establish_peer_link(PeerLinkParams {
+                session_id: grant.session_id,
+                is_host: false,
+                pref: grant.transport_pref,
+                local_udp_socket: socket,
+                peer_endpoints: &grant.peer_endpoints,
+                server_tcp: grant.server_tcp,
+                tunnel: grant.tunnel.as_ref(),
+                server_udp: grant.server_udp,
+            })
+            .await
+        },
         cmd_rx,
     )
     .await
@@ -378,6 +400,9 @@ pub(super) async fn viewer_handshake_and_auth(
         mut receiver,
     } = raw_link.upgrade_encrypted(cipher);
 
+    if reconnect_token_in.is_none() {
+        let _ = phase_tx.send(ViewerPhase::Connecting(ViewerConnectStage::Verifying));
+    }
     // 2. Submit encrypted auth (verification code OR seamless reconnect token)
     if let Err(e) = sender
         .send_control(&SessionMsg::AuthSubmit {
@@ -396,11 +421,9 @@ pub(super) async fn viewer_handshake_and_auth(
         ));
     }
 
-    let wait_timeout = if reconnect_token_in.is_some() {
-        Duration::from_secs(15)
-    } else {
-        Duration::from_secs(125)
-    };
+    // Extend the deadline only after a successful verification reaches the approval phase.
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(18);
+    let mut received_approval_phase = false;
 
     loop {
         let msg = tokio::select! {
@@ -411,7 +434,7 @@ pub(super) async fn viewer_handshake_and_auth(
                 }
                 continue;
             }
-            res = tokio::time::timeout(wait_timeout, receiver.recv()) => {
+            res = tokio::time::timeout_at(deadline, receiver.recv()) => {
                 match res {
                     Ok(Ok(m)) => m,
                     Ok(Err(e)) => {
@@ -434,10 +457,14 @@ pub(super) async fn viewer_handshake_and_auth(
                 ..
             } => {
                 host_name = name;
-                let _ = phase_tx.send(ViewerPhase::WaitingHostConsent {
-                    host_name: host_name.clone(),
-                    host_os: os,
-                });
+                if reconnect_token_in.is_none() && !received_approval_phase {
+                    received_approval_phase = true;
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(125);
+                    let _ = phase_tx.send(ViewerPhase::WaitingHostConsent {
+                        host_name: host_name.clone(),
+                        host_os: os,
+                    });
+                }
             }
             SessionMsg::SessionStarted {
                 allow_control,

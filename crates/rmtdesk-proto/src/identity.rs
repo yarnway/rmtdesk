@@ -1,7 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -111,6 +111,15 @@ impl DeviceIdentity {
         self.signing_key.verifying_key().to_bytes()
     }
 
+    pub fn public_key_hex(&self) -> String {
+        let mut hex = String::with_capacity(64);
+        for byte in self.public_key_bytes() {
+            use std::fmt::Write as _;
+            write!(hex, "{byte:02x}").expect("writing into String cannot fail");
+        }
+        hex
+    }
+
     pub fn device_id(&self) -> DeviceId {
         self.device_id
     }
@@ -134,6 +143,6 @@ pub fn verify_device_signature(
         VerifyingKey::from_bytes(public_key_bytes).map_err(|_| ProtoError::InvalidPublicKey)?;
     let sig = Signature::from_bytes(signature_bytes);
     verifying_key
-        .verify(message, &sig)
+        .verify_strict(message, &sig)
         .map_err(|_| ProtoError::InvalidSignature)
 }

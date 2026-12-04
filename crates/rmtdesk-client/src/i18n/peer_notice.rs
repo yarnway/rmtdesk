@@ -119,6 +119,8 @@ fn exact_notice(message: &str) -> Option<&'static str> {
             "Could not verify the remote device identity. The connection may have been intercepted."
         }
         "等待对方响应超时" => "The remote device did not respond in time",
+        "本机未获云端发起连接权限" => "This device is not authorized to start a remote session",
+        "配对响应与目标设备不一致" => "The server returned a different device than the one requested",
         "模拟链路断开" => "Simulated network interruption",
         "被控方已结束共享" => "The remote device stopped sharing",
         "无法读取本地文件" => "Could not read the local file",

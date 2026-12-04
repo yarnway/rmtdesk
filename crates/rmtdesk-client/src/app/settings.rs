@@ -4,19 +4,19 @@ use std::{path::PathBuf, sync::Arc};
 
 use eframe::egui::{self, Align, Frame, Layout, Margin, RichText, Rounding, Stroke, Vec2};
 use rmtdesk_ffi::platform::{
-    autostart_is_enabled, launch_msi_installer, open_folder, open_url,
-    pick_receive_folder, set_autostart, set_prevent_sleep,
+    autostart_is_enabled, launch_msi_installer, open_folder, open_url, pick_receive_folder,
+    set_autostart, set_prevent_sleep,
 };
 use rmtdesk_net::file_transfer::default_receive_dir;
-use rmtdesk_proto::invite::{CodeVerificationKind, ConnectAuthMode};
 use rmtdesk_net::proxy::ProxyMode;
+use rmtdesk_proto::invite::{CodeVerificationKind, ConnectAuthMode};
 
 use crate::config::MacKeyMapping;
 use crate::icons::{draw_icon, Icon};
 use crate::theme::{
-    apply_theme, brand_badge, card_header, hairline_divider,
-    icon_pill_button, icon_segmented_tabs, inset_plate, primary_button, segmented_tabs,
-    settings_row, status_pill, surface_card, toggle_row, Palette,
+    apply_theme, brand_badge, card_header, hairline_divider, icon_pill_button, icon_segmented_tabs,
+    inset_plate, primary_button, segmented_tabs, settings_row, status_pill, surface_card,
+    toggle_row, Palette,
 };
 use crate::updater::{
     spawn_check_update, spawn_download_update, ReleaseInstaller, UpdateError, UpdateState,
@@ -114,7 +114,7 @@ impl RmtDeskApp {
                     ctx.request_repaint();
                 } else {
                     self.config.language = previous;
-                    self.show_notice(text!(previous, SaveFailed), true);
+                    self.show_error(text!(previous, SaveFailed));
                 }
             }
         });
@@ -144,7 +144,7 @@ impl RmtDeskApp {
                     }
                     Err(_) => {
                         self.config.autostart_enabled = autostart_is_enabled();
-                        self.show_notice(text!(self.config.language, AutostartFailed), true);
+                        self.show_error(text!(self.config.language, AutostartFailed));
                     }
                 }
             }
@@ -161,23 +161,6 @@ impl RmtDeskApp {
                 &mut self.config.prevent_sleep,
             ) {
                 let _ = set_prevent_sleep(self.config.prevent_sleep);
-                dirty = true;
-            }
-
-            ui.add_space(10.0);
-            hairline_divider(ui, p.hairline);
-            ui.add_space(10.0);
-
-            if toggle_row(
-                ui,
-                p,
-                text!(self.config.language, ClipboardInviteDetection),
-                Some(text!(self.config.language, ClipboardInviteDetectionInfo)),
-                &mut self.config.clipboard_invite_detect,
-            ) {
-                if !self.config.clipboard_invite_detect {
-                    self.detected_clip_invite = None;
-                }
                 dirty = true;
             }
 
@@ -314,7 +297,7 @@ impl RmtDeskApp {
                         }
                         Ok(None) => {}
                         Err(_) => {
-                            self.show_notice(text!(self.config.language, FolderPickerFailed), true);
+                            self.show_error(text!(self.config.language, FolderPickerFailed));
                         }
                     }
                 }
@@ -329,10 +312,7 @@ impl RmtDeskApp {
                 {
                     let _ = std::fs::create_dir_all(&effective_dir);
                     if open_folder(&effective_dir).is_err() {
-                        self.show_notice(
-                            text!(self.config.language, OpenReceiveFolderFailed),
-                            true,
-                        );
+                        self.show_error(text!(self.config.language, OpenReceiveFolderFailed));
                     }
                 }
                 if is_custom
@@ -885,7 +865,7 @@ impl RmtDeskApp {
             } else if launch_msi_installer(&msi_path).is_ok() {
                 self.request_full_exit(ctx);
             } else {
-                self.show_notice(text!(language, InstallerLaunchFailed), true);
+                self.show_error(text!(language, InstallerLaunchFailed));
             }
         }
     }

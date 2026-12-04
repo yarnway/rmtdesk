@@ -16,12 +16,13 @@ pub use host::{
 };
 pub use viewer::{
     start_viewer_session, start_viewer_session_with_audio, ViewerAudioOptions, ViewerCmd,
-    ViewerHandle, ViewerPhase, ViewerStats,
+    ViewerConnectStage, ViewerHandle, ViewerPhase, ViewerStats,
 };
 
 pub fn local_video_quality(quality: QualityPreset) -> QualityPreset {
     // The Windows 7 Media Foundation H.264 decoder only supports up to 1080p.
-    if cfg!(target_vendor = "win7") && !matches!(quality, QualityPreset::Balanced | QualityPreset::Fast)
+    if cfg!(target_vendor = "win7")
+        && !matches!(quality, QualityPreset::Balanced | QualityPreset::Fast)
     {
         QualityPreset::Balanced
     } else {

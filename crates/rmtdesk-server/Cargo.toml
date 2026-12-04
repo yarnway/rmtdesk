@@ -9,9 +9,17 @@ repository.workspace = true
 bincode.workspace = true
 clap.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+rustls-pemfile.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 rmtdesk-proto.workspace = true
+
+[dev-dependencies]
+rcgen = "0.13.2"
+tempfile.workspace = true

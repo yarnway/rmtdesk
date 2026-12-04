@@ -2,8 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tracing::{debug, info};
@@ -17,6 +16,7 @@ use rmtdesk_proto::signaling::{
 use rmtdesk_proto::{deserialize_bounded, MAX_FRAME_LEN};
 
 pub use crate::tcp_framing::TcpFrameReader;
+use crate::cloud::{connect_cloud, split_tcp, split_tls, CloudRelay, StreamRead, StreamWrite};
 use crate::tcp_framing::TcpFrameWriter;
 use crate::udp_channel::{
     make_punch_packet, parse_punch_packet, UdpChannel, UdpRoute, UdpSender, UdpStatsSnapshot,
@@ -37,12 +37,12 @@ pub struct EncryptedTransport {
 
 enum RawSender {
     Udp(UdpSender),
-    Tcp(TcpFrameWriter<OwnedWriteHalf>),
+    Tcp(TcpFrameWriter<StreamWrite>),
 }
 
 enum RawReceiver {
     Udp(UdpChannel),
-    Tcp(TcpFrameReader<OwnedReadHalf>),
+    Tcp(TcpFrameReader<StreamRead>),
 }
 
 #[derive(Clone)]
@@ -51,7 +51,7 @@ enum TransportTxInner {
         raw: UdpSender,
         cipher: Arc<Mutex<TxCipher>>,
     },
-    Tcp(Arc<Mutex<(TcpFrameWriter<OwnedWriteHalf>, TxCipher)>>),
+    Tcp(Arc<Mutex<(TcpFrameWriter<StreamWrite>, TxCipher)>>),
 }
 
 #[derive(Clone)]
@@ -257,12 +257,34 @@ pub async fn establish_peer_link(params: PeerLinkParams<'_>) -> Result<RawPeerLi
     // Tier 3: TCP Relay Fallback (penetrates strict UDP-blocking firewalls)
     let stream = connect_tcp_relay(server_tcp, tunnel, session_id, is_host).await?;
     info!(session_id, %server_tcp, "Tier-3 TCP Relay link established");
-    let (r, w) = stream.into_split();
-    Ok(RawPeerLink {
+    let (reader, writer) = split_tcp(stream);
+    Ok(tcp_peer_link(reader, writer))
+}
+
+pub(crate) async fn establish_cloud_peer_link(
+    session_id: u64,
+    relay: &CloudRelay,
+) -> Result<RawPeerLink, NetError> {
+    // A paired ticket lasts 25 seconds, including CONNECT, TLS, and partner rendezvous.
+    let stream = tokio::time::timeout(Duration::from_secs(22), async {
+        let (mut stream, _) = connect_cloud(&relay.address, relay.proxy).await?;
+        bind_tcp_relay(
+            &mut stream,
+            ClientToServer::CloudRelayBind { session_id, ticket: relay.ticket },
+            session_id,
+        ).await?;
+        Ok::<_, NetError>(stream)
+    }).await.map_err(|_| NetError::Timeout)??;
+    let (reader, writer) = split_tls(stream);
+    Ok(tcp_peer_link(reader, writer))
+}
+
+fn tcp_peer_link(reader: StreamRead, writer: StreamWrite) -> RawPeerLink {
+    RawPeerLink {
         kind: ActiveTransportKind::TcpRelay,
-        raw_tx: RawSender::Tcp(TcpFrameWriter::new(w, MAX_FRAME_LEN, TCP_WRITE_TIMEOUT)),
-        raw_rx: RawReceiver::Tcp(TcpFrameReader::new(r, MAX_FRAME_LEN)),
-    })
+        raw_tx: RawSender::Tcp(TcpFrameWriter::new(writer, MAX_FRAME_LEN, TCP_WRITE_TIMEOUT)),
+        raw_rx: RawReceiver::Tcp(TcpFrameReader::new(reader, MAX_FRAME_LEN)),
+    }
 }
 
 async fn try_direct_udp_punch(
@@ -416,11 +438,23 @@ async fn connect_tcp_relay(
         session_id,
         is_host,
     };
+    bind_tcp_relay(&mut stream, bind_msg, session_id).await?;
+    Ok(stream)
+}
+
+async fn bind_tcp_relay(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    bind_msg: ClientToServer,
+    session_id: u64,
+) -> Result<(), NetError> {
     let payload = bincode::serialize(&bind_msg).map_err(rmtdesk_proto::ProtoError::from)?;
     let mut frame = Vec::with_capacity(4 + payload.len());
     frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     frame.extend_from_slice(&payload);
-    tokio::time::timeout(TCP_RELAY_TIMEOUT, stream.write_all(&frame))
+    tokio::time::timeout(TCP_RELAY_TIMEOUT, async {
+        stream.write_all(&frame).await?;
+        stream.flush().await
+    })
         .await
         .map_err(|_| NetError::Timeout)??;
 
@@ -439,13 +473,14 @@ async fn connect_tcp_relay(
         .map_err(|_| NetError::Timeout)??;
     let resp: ServerToClient = deserialize_bounded(&buf, 65536)?;
     match resp {
-        ServerToClient::RelayReady { session_id: sid } if sid == session_id => Ok(stream),
+        ServerToClient::RelayReady { session_id: sid } if sid == session_id => Ok(()),
+        ServerToClient::PairError { message, .. } => Err(NetError::Rejected(message)),
         _ => Err(NetError::Signaling("unexpected TCP relay response".into())),
     }
 }
 
 async fn seal_and_write_tcp_frame(
-    state: &Mutex<(TcpFrameWriter<OwnedWriteHalf>, TxCipher)>,
+    state: &Mutex<(TcpFrameWriter<StreamWrite>, TxCipher)>,
     plaintext: &[u8],
 ) -> Result<(), NetError> {
     let mut guard = state.lock().await;
