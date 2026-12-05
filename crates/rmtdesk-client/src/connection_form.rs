@@ -1,6 +1,12 @@
 use rmtdesk_proto::identity::DeviceId;
 use rmtdesk_proto::invite::parse_invite_text;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectionField {
+    Device,
+    Code,
+}
+
 #[derive(Default)]
 pub(crate) struct ConnectionForm {
     pub id: String,
@@ -8,6 +14,7 @@ pub(crate) struct ConnectionForm {
     pub reveal_code: bool,
     pub focus_code: bool,
     pub error: Option<String>,
+    pub error_field: Option<ConnectionField>,
     pub scroll_to_error: bool,
     last_valid_id: Option<DeviceId>,
 }
@@ -48,7 +55,13 @@ impl ConnectionForm {
 
     pub fn set_error(&mut self, message: impl Into<String>) {
         self.error = Some(message.into());
+        self.error_field = None;
         self.scroll_to_error = true;
+    }
+
+    pub fn set_field_error(&mut self, field: ConnectionField, message: &str) {
+        self.set_error(message);
+        self.error_field = Some(field);
     }
 }
 

@@ -3,6 +3,8 @@ use super::session_ui::{
     session_section_label,
 };
 use super::*;
+use crate::connection_form::ConnectionField;
+use crate::theme::{CONTROL, FIELD, MD, RADIUS, ROW, SM, XS};
 use rmtdesk_proto::invite::parse_invite_text;
 
 fn sharing_display_picker(
@@ -45,19 +47,19 @@ impl RmtDeskApp {
             Some(id) => id,
             None => {
                 self.connection_form
-                    .set_error(text!(language, InvalidDeviceId));
+                    .set_field_error(ConnectionField::Device, text!(language, InvalidDeviceId));
                 return;
             }
         };
         if target_id == self.identity.device_id() {
             self.connection_form
-                .set_error(text!(language, SelfConnection));
+                .set_field_error(ConnectionField::Device, text!(language, SelfConnection));
             return;
         }
         let code = self.connection_form.code.trim().to_string();
         if !code.is_empty() && !crate::config::is_valid_code(&code) {
             self.connection_form
-                .set_error(text!(language, InvalidCodeLength));
+                .set_field_error(ConnectionField::Code, text!(language, InvalidCodeLength));
             return;
         }
         if !matches!(self.signaling.status(), SignalingStatus::Online { .. }) {
@@ -170,7 +172,7 @@ impl RmtDeskApp {
                     password: !self.show_custom_code_editor,
                     monospace: true,
                     font_size: 14.5,
-                    height: 38.0,
+                    height: FIELD,
                 },
                 Some(if self.show_custom_code_editor {
                     InputAction::Labeled(Icon::EyeOff, text!(language, Hide))
@@ -458,18 +460,11 @@ impl RmtDeskApp {
     }
 
     pub(super) fn render_remote_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: Palette) {
-        if self.service_setup.is_some() {
-            ui.add_enabled_ui(self.viewer.is_none(), |ui| {
-                self.render_service_setup(ctx, ui, p)
-            });
-            ui.add_space(10.0);
-        }
-
         // Responsive 2-Column (wide) / Stacked 1-Column (narrow) Workspace
         let avail_w = ui.available_width();
-        if avail_w >= 740.0 {
+        if avail_w >= 608.0 {
             ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
+                ui.spacing_mut().item_spacing.x = MD;
                 ui.columns(2, |cols| {
                     self.render_connect_remote_card(ctx, &mut cols[0], p);
                     self.render_host_identity_card(&mut cols[1], p);
@@ -477,7 +472,7 @@ impl RmtDeskApp {
             });
         } else {
             self.render_connect_remote_card(ctx, ui, p);
-            ui.add_space(14.0);
+            ui.add_space(SM);
             self.render_host_identity_card(ui, p);
         }
 
@@ -502,9 +497,9 @@ impl RmtDeskApp {
         let mut remove_id = None;
         let selected = DeviceId::parse_flexible(&self.connection_form.id).ok();
 
-        ui.add_space(12.0);
+        ui.add_space(SM);
         surface_card(p)
-            .inner_margin(Margin::symmetric(18.0, 14.0))
+            .inner_margin(Margin::same(MD))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -548,7 +543,7 @@ impl RmtDeskApp {
                                     1.0_f32,
                                     if active { p.accent } else { p.plate_border },
                                 ))
-                                .rounding(Rounding::same(10.0))
+                                .rounding(Rounding::same(RADIUS))
                                 .inner_margin(Margin::symmetric(3.0, 2.0))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
@@ -628,36 +623,35 @@ impl RmtDeskApp {
                     }
                 });
             });
-            ui.add_space(14.0);
+            ui.add_space(SM);
 
             let id_plate = inset_plate(p).show(ui, |ui| {
-                ui.set_width((ui.available_width()).max(120.0));
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(text!(language, LocalDeviceId))
-                            .size(12.0)
-                            .color(p.text_muted),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_pill_button(ui, p, Icon::Copy, text!(language, CopyId), true)
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(text!(language, LocalDeviceId))
+                        .size(12.0)
+                        .color(p.text_muted),
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), ROW),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        if icon_pill_button(ui, p, Icon::Copy, "", false)
+                            .on_hover_text(text!(language, CopyId))
                             .clicked()
                         {
                             let _ = clipboard_set_text(&compact_id);
                         }
-                    });
-                });
-                ui.add_space(4.0);
-                let id_size = if ui.available_width() < 280.0 {
-                    24.0
-                } else {
-                    29.0
-                };
-                ui.label(
-                    RichText::new(&grouped_id)
-                        .monospace()
-                        .size(id_size)
-                        .strong()
-                        .color(p.text_primary),
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(&grouped_id)
+                                    .monospace()
+                                    .size(24.0)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                        });
+                    },
                 );
             });
             if id_plate
@@ -710,14 +704,9 @@ impl RmtDeskApp {
                                         let rem_new = inv.remaining_secs();
                                         self.cached_temp_code = Some((inv.code, rem_new));
                                     }
-                                    if icon_pill_button(
-                                        ui,
-                                        p,
-                                        Icon::Copy,
-                                        text!(language, CopyInvite),
-                                        true,
-                                    )
-                                    .clicked()
+                                    if icon_pill_button(ui, p, Icon::Copy, "", false)
+                                        .on_hover_text(text!(language, CopyInvite))
+                                        .clicked()
                                     {
                                         let _ =
                                             clipboard_set_text(&format_invite_text(&my_id, &code));
@@ -757,24 +746,13 @@ impl RmtDeskApp {
         p: Palette,
     ) {
         let language = self.config.language;
-        let compact = ctx.screen_rect().height() < 500.0;
-        let field_height = if compact { 34.0 } else { 38.0 };
-        let form_gap = if compact { 4.0 } else { 7.0 };
-        let card = session_card(p);
-        let card = if compact {
-            card.inner_margin(Margin::symmetric(12.0, 8.0))
-        } else {
-            card
-        };
-        card.show(ui, |ui| {
-            if compact {
-                ui.spacing_mut().item_spacing.y = 3.0;
-            }
+        let field_height = FIELD;
+        session_card(p).show(ui, |ui| {
             let pending = self.viewer.is_some();
             let enter_pressed = ui
                 .add_enabled_ui(!pending, |ui| {
                     ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 35.0),
+                        Vec2::new(ui.available_width(), CONTROL),
                         Layout::right_to_left(Align::Center),
                         |ui| {
                             icon_segmented_tabs(
@@ -797,7 +775,7 @@ impl RmtDeskApp {
                             });
                         },
                     );
-                    ui.add_space(form_gap);
+                    ui.add_space(XS);
 
                     ui.horizontal(|ui| {
                         draw_icon(ui, Icon::Devices, 13.0, p.text_muted);
@@ -812,11 +790,15 @@ impl RmtDeskApp {
                             hint: text!(language, DeviceIdHint),
                             password: false,
                             monospace: true,
-                            font_size: 16.0,
+                            font_size: 15.0,
                             height: field_height,
                         },
                         None,
                     );
+                    if std::mem::take(&mut self.focus_quick_connect) {
+                        id_resp.request_focus();
+                        id_resp.scroll_to_me(None);
+                    }
                     if id_resp.changed() {
                         self.connection_form.error = None;
                         clamp_chars(&mut self.connection_form.id, 64);
@@ -830,7 +812,9 @@ impl RmtDeskApp {
                     let id_enter =
                         id_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-                    ui.add_space(form_gap);
+                    self.render_connection_error(ui, p, Some(ConnectionField::Device));
+
+                    ui.add_space(XS);
 
                     ui.horizontal(|ui| {
                         draw_icon(ui, Icon::Key, 13.0, p.text_muted);
@@ -866,17 +850,21 @@ impl RmtDeskApp {
                     if toggle_vis {
                         self.connection_form.reveal_code = !self.connection_form.reveal_code;
                     }
-                    let enter_pressed = id_enter
-                        || (code_resp.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-
-                    enter_pressed
+                    self.render_connection_error(ui, p, Some(ConnectionField::Code));
+                    id_enter
+                        || (code_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 })
                 .inner;
 
-            ui.add_space(if compact { 5.0 } else { 8.0 });
+            ui.add_space(XS);
             if pending {
                 let status = match self.viewer_phase {
+                    Some(ViewerPhase::Connecting(ViewerConnectStage::Securing)) => {
+                        text!(language, SecuringSession)
+                    }
+                    Some(ViewerPhase::Connecting(ViewerConnectStage::Verifying)) => {
+                        text!(language, WaitingForAuth)
+                    }
                     Some(ViewerPhase::WaitingHostConsent { .. }) => {
                         text!(language, SessionWaitApproval)
                     }
@@ -902,19 +890,30 @@ impl RmtDeskApp {
                 }
             }
 
-            if let Some(ref err_msg) = self.connection_form.error {
-                ui.add_space(6.0);
-                let display = if language == Language::Chinese {
-                    err_msg.strip_prefix("signaling error: ").unwrap_or(err_msg)
-                } else {
-                    err_msg
-                };
-                let message = peer_notice(language, display);
-                let banner = connection_error(ui, p, &message);
-                if std::mem::take(&mut self.connection_form.scroll_to_error) {
-                    banner.scroll_to_me(Some(Align::BOTTOM));
-                }
-            }
+            self.render_connection_error(ui, p, None);
         });
+    }
+
+    fn render_connection_error(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: Palette,
+        field: Option<ConnectionField>,
+    ) {
+        let form = &mut self.connection_form;
+        let Some(error) = form.error.as_deref().filter(|_| form.error_field == field) else {
+            return;
+        };
+        let language = self.config.language;
+        let display = if language == Language::Chinese {
+            error.strip_prefix("signaling error: ").unwrap_or(error)
+        } else {
+            error
+        };
+        let message = peer_notice(language, display);
+        let banner = connection_error(ui, p, &message);
+        if std::mem::take(&mut form.scroll_to_error) {
+            banner.scroll_to_me(Some(Align::BOTTOM));
+        }
     }
 }

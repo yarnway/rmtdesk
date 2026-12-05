@@ -14,17 +14,16 @@ use tokio::{runtime::Handle as TokioHandle, sync::mpsc::error::TrySendError};
 
 use crate::icons::{draw_icon, Icon};
 use crate::theme::{
-    danger_button, icon_close_button, icon_pill_button, inset_plate, secondary_button,
-    viewer_overlay_frame, Palette,
+    icon_close_button, icon_pill_button, secondary_button, session_chrome, viewer_overlay_frame,
+    Palette, CONTROL, MD, RADIUS, ROW, SM, SMALL_TEXT, STATUS, TOOLBAR, VIDEO_CANVAS, XS,
 };
 
 use super::session_ui::{connection_error, session_section_label};
 use super::{format_monitor_short_label, truncate_str, RmtDeskApp};
 
 impl RmtDeskApp {
-    pub(super) fn render_viewer_mode(&mut self, ctx: &egui::Context) {
+    pub(super) fn render_viewer_mode(&mut self, ctx: &egui::Context, dp: Palette) {
         let language = self.config.language;
-        let dp = Palette::for_mode(true);
         let phase = self.viewer_phase.clone();
         let video_ready = self
             .viewer
@@ -34,15 +33,7 @@ impl RmtDeskApp {
         let mut cmd_queue: Vec<ViewerCmd> = Vec::new();
 
         if self.config.enable_remote_hotkeys && !self.close_confirm_open {
-            let (f11, toggle_watch, next_mon, disc_key) = ctx.input(|i| {
-                let ctrl_alt = i.modifiers.ctrl && i.modifiers.alt;
-                (
-                    i.key_pressed(egui::Key::F11),
-                    ctrl_alt && i.key_pressed(egui::Key::V),
-                    ctrl_alt && i.key_pressed(egui::Key::M),
-                    ctrl_alt && i.key_pressed(egui::Key::D),
-                )
-            });
+            let (f11, toggle_watch, next_mon, disc_key) = ctx.input(session_hotkeys);
             if f11 {
                 self.is_fullscreen = !self.is_fullscreen;
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.is_fullscreen));
@@ -111,17 +102,26 @@ impl RmtDeskApp {
             _ => None,
         };
         if let Some((stats, attempt)) = header {
-            self.render_session_header(
-                ctx,
-                stats,
-                attempt,
-                &mut cmd_queue,
-                &mut disconnect_clicked,
-            );
+            let overlay = self.is_fullscreen && self.auto_hide_viewer_toolbar && attempt.is_none();
+            let header_height = TOOLBAR + if stats.monitors.len() > 1 { ROW } else { 0.0 };
+            let show_toolbar = !overlay || self.reveal_fullscreen_toolbar(ctx, header_height);
+            if show_toolbar {
+                self.render_session_header(
+                    ctx,
+                    stats,
+                    attempt,
+                    dp,
+                    (overlay, &mut cmd_queue, &mut disconnect_clicked),
+                );
+            }
+            if !overlay {
+                render_session_status(ctx, dp, language, stats, attempt);
+                self.viewer_toolbar_revealed = false;
+            }
         }
 
         egui::CentralPanel::default()
-            .frame(Frame::none().fill(Color32::from_rgb(8, 10, 15)))
+            .frame(Frame::none().fill(VIDEO_CANVAS))
             .show(ctx, |ui| {
                 let avail = ui.available_rect_before_wrap();
                 let mut active_draw_rect = None;
@@ -149,7 +149,8 @@ impl RmtDeskApp {
                             } else {
                                 Sense::hover()
                             };
-                            let resp = ui.allocate_rect(draw_rect, sense);
+                            // Keep actual-pixel frames clipped to the video viewport, including their hit area.
+                            let resp = ui.allocate_rect(draw_rect.intersect(avail), sense);
                             ui.painter().image(
                                 tex.id(),
                                 draw_rect,
@@ -177,11 +178,8 @@ impl RmtDeskApp {
                             egui::Area::new(egui::Id::new("drag_drop_overlay"))
                                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                                 .show(ctx, |ui| {
-                                    ui.set_style(ctx.style_of(egui::Theme::Dark));
                                     viewer_overlay_frame(dp)
-                                        .stroke(Stroke::new(2.0_f32, dp.input_focus))
-                                        .rounding(Rounding::same(16.0))
-                                        .inner_margin(Margin::symmetric(34.0, 22.0))
+                                        .stroke(Stroke::new(1.0_f32, dp.input_focus))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 draw_icon(ui, Icon::Download, 20.0, dp.accent_text);
@@ -189,7 +187,7 @@ impl RmtDeskApp {
                                                     RichText::new(text!(language, DropToSend))
                                                         .size(16.0)
                                                         .strong()
-                                                        .color(Color32::WHITE),
+                                                        .color(dp.text_primary),
                                                 );
                                             });
                                         });
@@ -267,263 +265,278 @@ impl RmtDeskApp {
         }
     }
 
+    fn reveal_fullscreen_toolbar(&mut self, ctx: &egui::Context, height: f32) -> bool {
+        if self.session_options_open || self.monitor_popover_open || self.close_confirm_open {
+            return true;
+        }
+        let top = ctx.screen_rect().top();
+        let (pos, held) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down()));
+        let reveal_area = if self.viewer_toolbar_revealed {
+            height
+        } else {
+            XS
+        };
+        if !held {
+            self.viewer_toolbar_revealed = pos.is_some_and(|pos| pos.y <= top + reveal_area);
+        }
+        self.viewer_toolbar_revealed
+    }
+
     fn render_session_header(
         &mut self,
         ctx: &egui::Context,
         stats: &ViewerStats,
         reconnect_attempt: Option<u32>,
-        commands: &mut Vec<ViewerCmd>,
-        disconnect_clicked: &mut bool,
+        palette: Palette,
+        (overlay, commands, disconnect_clicked): (bool, &mut Vec<ViewerCmd>, &mut bool),
     ) {
         let language = self.config.language;
-        let palette = Palette::for_mode(true);
-        let wide = ctx.screen_rect().width() >= 920.0;
+        let wide = ctx.screen_rect().width() >= 720.0;
         let has_tabs = stats.monitors.len() > 1;
         let interactive = reconnect_attempt.is_none();
         let watch_only = self.view_only_mode || !stats.allow_control;
-        let header = egui::TopBottomPanel::top("viewer_session_header")
-            .frame(
-                Frame::none()
-                    .fill(palette.rail_bg)
-                    .stroke(Stroke::new(1.0_f32, palette.viewer_hairline))
-                    .inner_margin(Margin::symmetric(12.0, 6.0)),
-            )
-            .show(ctx, |ui| {
-                ui.set_style(ctx.style_of(egui::Theme::Dark));
-                if self.close_confirm_open {
-                    ui.disable();
-                }
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 28.0),
-                    Layout::right_to_left(Align::Center),
-                    |ui| {
-                        if danger_button(ui, palette, text!(language, Disconnect), 28.0)
-                            .on_hover_text(text!(language, DisconnectAndReturn))
-                            .clicked()
+        let panel = session_chrome(palette).inner_margin(Margin::symmetric(MD, 0.0));
+        let mut contents = |ui: &mut egui::Ui| {
+            if self.close_confirm_open {
+                ui.disable();
+            }
+            ui.spacing_mut().item_spacing = Vec2::new(XS, 0.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), TOOLBAR),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    let end = text!(language, Disconnect);
+                    if session_icon(ui, palette, Icon::Close, end, false).clicked() {
+                        *disconnect_clicked = true;
+                    }
+                    let fullscreen = if self.is_fullscreen {
+                        text!(language, ExitFullscreen)
+                    } else {
+                        text!(language, Fullscreen)
+                    };
+                    if session_icon(
+                        ui,
+                        palette,
+                        Icon::Fullscreen,
+                        fullscreen,
+                        self.is_fullscreen,
+                    )
+                    .clicked()
+                    {
+                        self.is_fullscreen = !self.is_fullscreen;
+                        self.viewer_toolbar_revealed = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.is_fullscreen));
+                    }
+
+                    if interactive {
+                        let options_tip = if self.session_options_open {
+                            text!(language, HideSessionOptions)
+                        } else {
+                            text!(language, ShowSessionOptions)
+                        };
+                        let options = if wide {
+                            icon_pill_button(
+                                ui,
+                                palette,
+                                Icon::Sliders,
+                                text!(language, SessionOptions),
+                                self.session_options_open,
+                            )
+                            .on_hover_text(options_tip)
+                        } else {
+                            session_icon(
+                                ui,
+                                palette,
+                                Icon::Sliders,
+                                options_tip,
+                                self.session_options_open,
+                            )
+                        };
+                        let options = if self.latest_transfer.as_ref().is_some_and(|progress| {
+                            matches!(progress.status, TransferStatus::Failed(_))
+                        }) {
+                            let dot = options.rect.right_top() + Vec2::new(-5.0, 5.0);
+                            ui.painter().circle_filled(dot, 2.5, palette.danger);
+                            options.on_hover_text(text!(language, TransferNeedsAttention))
+                        } else {
+                            options
+                        };
+                        if options.clicked() {
+                            self.session_options_open = !self.session_options_open;
+                            self.monitor_popover_open = false;
+                        }
+
+                        let audio_tip = if !stats.allow_audio {
+                            text!(language, RemoteAudioUnavailable)
+                        } else if self.audio_muted {
+                            text!(language, EnableRemoteAudio)
+                        } else {
+                            text!(language, DisableRemoteAudio)
+                        };
+                        let audio_icon = if stats.allow_audio && !self.audio_muted {
+                            Icon::VolumeOn
+                        } else {
+                            Icon::VolumeOff
+                        };
+                        let audio = ui
+                            .add_enabled_ui(stats.allow_audio, |ui| {
+                                session_icon(ui, palette, audio_icon, audio_tip, !self.audio_muted)
+                            })
+                            .inner;
+                        if audio.clicked() {
+                            self.audio_muted = !self.audio_muted;
+                            if let Some(viewer) = &self.viewer {
+                                viewer.set_audio_enabled(!self.audio_muted);
+                            }
+                        }
+
+                        let layout_hint = format!(
+                            "{} · {}",
+                            text!(language, DisplayLayout),
+                            format_monitor_short_label(
+                                language,
+                                stats.active_monitor,
+                                &stats.monitors
+                            )
+                        );
+                        if session_icon(
+                            ui,
+                            palette,
+                            Icon::Monitor,
+                            &layout_hint,
+                            self.monitor_popover_open,
+                        )
+                        .clicked()
                         {
-                            *disconnect_clicked = true;
+                            self.monitor_popover_open = !self.monitor_popover_open;
+                            self.session_options_open = false;
                         }
 
-                        if interactive {
-                            let fullscreen = if self.is_fullscreen {
-                                text!(language, ExitFullscreen)
-                            } else {
-                                text!(language, Fullscreen)
-                            };
-                            if session_icon(
-                                ui,
-                                palette,
-                                Icon::Fullscreen,
-                                fullscreen,
-                                self.is_fullscreen,
-                            )
-                            .clicked()
-                            {
-                                self.is_fullscreen = !self.is_fullscreen;
-                                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(
-                                    self.is_fullscreen,
-                                ));
-                            }
-
-                            let options_tip = if self.session_options_open {
-                                text!(language, HideSessionOptions)
-                            } else {
-                                text!(language, ShowSessionOptions)
-                            };
-                            let options = if wide {
-                                icon_pill_button(
+                        let mode_label = if watch_only {
+                            text!(language, ViewingMode)
+                        } else {
+                            text!(language, ControllingMode)
+                        };
+                        let mode_hint = if !stats.allow_control {
+                            text!(language, RemoteControlUnavailable)
+                        } else if watch_only {
+                            text!(language, ViewingModeHint)
+                        } else {
+                            text!(language, ControllingModeHint)
+                        };
+                        let mode_icon = if watch_only { Icon::Eye } else { Icon::Mouse };
+                        let mode = ui
+                            .add_enabled_ui(stats.allow_control, |ui| {
+                                let response = icon_pill_button(
                                     ui,
                                     palette,
-                                    Icon::Sliders,
-                                    text!(language, SessionOptions),
-                                    self.session_options_open,
-                                )
-                                .on_hover_text(options_tip)
-                            } else {
-                                session_icon(
-                                    ui,
-                                    palette,
-                                    Icon::Sliders,
-                                    options_tip,
-                                    self.session_options_open,
-                                )
-                            };
-                            let options = if self.latest_transfer.as_ref().is_some_and(|progress| {
-                                matches!(progress.status, TransferStatus::Failed(_))
-                            }) {
-                                let dot = options.rect.right_top() + Vec2::new(-5.0, 5.0);
-                                ui.painter().circle_filled(dot, 2.5, palette.danger);
-                                options.on_hover_text(text!(language, TransferNeedsAttention))
-                            } else {
-                                options
-                            };
-                            if options.clicked() {
-                                self.session_options_open = !self.session_options_open;
-                                self.monitor_popover_open = false;
-                            }
-
-                            let audio_tip = if !stats.allow_audio {
-                                text!(language, RemoteAudioUnavailable)
-                            } else if self.audio_muted {
-                                text!(language, EnableRemoteAudio)
-                            } else {
-                                text!(language, DisableRemoteAudio)
-                            };
-                            let audio_icon = if stats.allow_audio && !self.audio_muted {
-                                Icon::VolumeOn
-                            } else {
-                                Icon::VolumeOff
-                            };
-                            let audio = ui
-                                .add_enabled_ui(stats.allow_audio, |ui| {
-                                    session_icon(
-                                        ui,
-                                        palette,
-                                        audio_icon,
-                                        audio_tip,
-                                        !self.audio_muted,
-                                    )
-                                })
-                                .inner;
-                            if audio.clicked() {
-                                self.audio_muted = !self.audio_muted;
-                                if let Some(viewer) = &self.viewer {
-                                    viewer.set_audio_enabled(!self.audio_muted);
-                                }
-                            }
-
-                            let layout_hint = format!(
-                                "{} · {}",
-                                text!(language, DisplayLayout),
-                                format_monitor_short_label(
-                                    language,
-                                    stats.active_monitor,
-                                    &stats.monitors
-                                )
-                            );
-                            if session_icon(
-                                ui,
-                                palette,
-                                Icon::Monitor,
-                                &layout_hint,
-                                self.monitor_popover_open,
-                            )
-                            .clicked()
-                            {
-                                self.monitor_popover_open = !self.monitor_popover_open;
-                                self.session_options_open = false;
-                            }
-
-                            let mode_label = if watch_only {
-                                text!(language, ViewingMode)
-                            } else {
-                                text!(language, ControllingMode)
-                            };
-                            let mode_hint = if !stats.allow_control {
-                                text!(language, RemoteControlUnavailable)
-                            } else if watch_only {
-                                text!(language, ViewingModeHint)
-                            } else {
-                                text!(language, ControllingModeHint)
-                            };
-                            let mode_icon = if watch_only { Icon::Eye } else { Icon::Mouse };
-                            let mode = ui
-                                .add_enabled_ui(stats.allow_control, |ui| {
-                                    let response = icon_pill_button(
-                                        ui,
-                                        palette,
-                                        mode_icon,
-                                        mode_label,
-                                        !watch_only,
-                                    );
-                                    response.widget_info(|| {
-                                        egui::WidgetInfo::labeled(
-                                            egui::WidgetType::Button,
-                                            ui.is_enabled(),
-                                            mode_label,
-                                        )
-                                    });
-                                    response
-                                        .on_hover_text(mode_hint)
-                                        .on_disabled_hover_text(mode_hint)
-                                })
-                                .inner;
-                            if mode.clicked() {
-                                self.toggle_view_only_mode(commands);
-                            }
-                        }
-
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            if let Some(attempt) = reconnect_attempt {
-                                ui.add(egui::Spinner::new().size(14.0).color(palette.warning));
-                                ui.label(
-                                    RichText::new(text!(language, Reconnecting))
-                                        .size(12.0)
-                                        .color(palette.warning_text),
-                                )
-                                .on_hover_text(text!(
-                                    language,
-                                    AutoReconnect,
-                                    attempt = attempt
-                                ));
-                            } else if wide && has_tabs {
-                                let tab_width = (ui.available_width() - 125.0).clamp(160.0, 420.0);
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(tab_width, 28.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.set_max_width(tab_width);
-                                        self.render_viewer_monitor_tabs(ui, stats, commands);
-                                    },
+                                    mode_icon,
+                                    if wide { mode_label } else { "" },
+                                    !watch_only,
                                 );
-                                render_session_identity(ui, palette, language, stats);
-                            } else {
-                                render_session_identity(ui, palette, language, stats);
-                            }
-                        });
-                    },
-                );
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        ui.is_enabled(),
+                                        mode_label,
+                                    )
+                                });
+                                response
+                                    .on_hover_text(mode_hint)
+                                    .on_disabled_hover_text(mode_hint)
+                            })
+                            .inner;
+                        if mode.clicked() {
+                            self.toggle_view_only_mode(commands);
+                        }
+                    }
 
-                if has_tabs && (!wide || !interactive) {
-                    ui.add_enabled_ui(interactive, |ui| {
-                        self.render_viewer_monitor_tabs(ui, stats, commands)
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        render_session_identity(
+                            ui,
+                            palette,
+                            language,
+                            stats,
+                            reconnect_attempt,
+                            overlay,
+                        );
                     });
-                }
-                if self.session_options_open && interactive {
-                    inset_plate(palette)
-                        .inner_margin(Margin::symmetric(12.0, 8.0))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            self.render_session_options(ui, stats, palette, watch_only, commands);
-                        });
-                }
-            });
-
-        if interactive && self.monitor_popover_open && !self.close_confirm_open {
-            self.render_monitor_topology_popover(
-                ctx,
-                stats,
-                commands,
-                header.response.rect.bottom(),
+                },
             );
+
+            if has_tabs {
+                ui.add_enabled_ui(interactive, |ui| {
+                    self.render_viewer_monitor_tabs(ui, palette, stats, commands)
+                });
+            }
+        };
+
+        let header_bottom = if overlay {
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("fullscreen_session_toolbar"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .movable(false)
+                .show(ctx, |ui| {
+                    panel.show(ui, |ui| {
+                        ui.set_width(screen.width() - 2.0 * MD);
+                        contents(ui);
+                    });
+                })
+                .response
+                .rect
+                .bottom()
+        } else {
+            egui::TopBottomPanel::top("viewer_session_header")
+                .frame(panel)
+                .show(ctx, contents)
+                .response
+                .rect
+                .bottom()
+        };
+
+        if interactive && !self.close_confirm_open {
+            if self.monitor_popover_open {
+                self.render_monitor_topology_popover(ctx, palette, stats, commands, header_bottom);
+            } else if self.session_options_open {
+                let width = (ctx.screen_rect().width() - MD * 4.0).min(480.0);
+                egui::Area::new(egui::Id::new("session_options_popover"))
+                    .anchor(Align2::RIGHT_TOP, Vec2::new(-SM, header_bottom + XS))
+                    .order(egui::Order::Foreground)
+                    .movable(false)
+                    .show(ctx, |ui| {
+                        viewer_overlay_frame(palette).show(ui, |ui| {
+                            ui.set_width(width);
+                            egui::ScrollArea::vertical()
+                                .max_height(
+                                    (ctx.screen_rect().height() - header_bottom - MD * 3.0)
+                                        .max(100.0),
+                                )
+                                .show(ui, |ui| {
+                                    self.render_session_options(
+                                        ui, stats, palette, watch_only, commands,
+                                    );
+                                });
+                        });
+                    });
+            }
         }
     }
 
     fn render_viewer_monitor_tabs(
         &self,
         ui: &mut egui::Ui,
+        palette: Palette,
         stats: &ViewerStats,
         commands: &mut Vec<ViewerCmd>,
     ) {
         let language = self.config.language;
-        let palette = Palette::for_mode(true);
         egui::ScrollArea::horizontal()
             .id_salt("viewer_monitor_pages")
-            .max_height(28.0)
+            .max_height(ROW)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.spacing_mut().interact_size.y = 28.0;
+                ui.spacing_mut().interact_size.y = CONTROL;
                 ui.horizontal(|ui| {
                     let mut tab = |index, label: &str, hint: &str| {
                         let selected = stats.active_monitor == index;
@@ -534,8 +547,8 @@ impl RmtDeskApp {
                                 palette.text_secondary
                             }))
                             .selected(selected)
-                            .rounding(Rounding::same(6.0))
-                            .min_size(Vec2::new(65.0, 28.0));
+                            .rounding(Rounding::same(RADIUS))
+                            .min_size(Vec2::new(65.0, CONTROL));
                         if ui.add(response).on_hover_text(hint).clicked() && !selected {
                             commands.push(ViewerCmd::SwitchMonitor(index));
                         }
@@ -568,6 +581,18 @@ impl RmtDeskApp {
         commands: &mut Vec<ViewerCmd>,
     ) {
         let language = self.config.language;
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), CONTROL),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                if icon_close_button(ui, palette, text!(language, Close)).clicked() {
+                    self.session_options_open = false;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    session_section_label(ui, palette, text!(language, SessionOptions));
+                });
+            },
+        );
         ui.label(
             RichText::new(text!(
                 language,
@@ -586,6 +611,16 @@ impl RmtDeskApp {
             .color(palette.viewer_text_muted)
             .size(11.5),
         );
+
+        let mut hide = self.auto_hide_viewer_toolbar;
+        if ui
+            .checkbox(&mut hide, text!(language, AutoHideToolbar))
+            .on_hover_text(text!(language, RevealSessionToolbar))
+            .changed()
+        {
+            self.auto_hide_viewer_toolbar = hide;
+            self.viewer_toolbar_revealed = true;
+        }
 
         ui.add_space(3.0);
         session_section_label(ui, palette, text!(language, SessionDisplayTools));
@@ -692,12 +727,12 @@ impl RmtDeskApp {
     fn render_monitor_topology_popover(
         &mut self,
         ctx: &egui::Context,
+        dp: Palette,
         stats: &ViewerStats,
         cmd_queue: &mut Vec<ViewerCmd>,
         header_bottom: f32,
     ) {
         let language = self.config.language;
-        let dp = Palette::for_mode(true);
         let mut close_popover = false;
         let pop_w = (ctx.screen_rect().width() - 36.0).clamp(280.0, 360.0);
 
@@ -705,172 +740,190 @@ impl RmtDeskApp {
             .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, header_bottom + 6.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                ui.set_style(ctx.style_of(egui::Theme::Dark));
-                viewer_overlay_frame(dp)
-                    .stroke(Stroke::new(1.2_f32, dp.input_focus))
-                    .inner_margin(Margin::same(14.0))
-                    .show(ui, |ui| {
-                        ui.set_width(pop_w);
-                        ui.horizontal(|ui| {
-                            draw_icon(ui, Icon::Monitor, 15.0, dp.accent_text);
-                            ui.label(
-                                RichText::new(text!(
-                                    language,
-                                    RemoteDisplays,
-                                    stats.monitors.len()
-                                ))
+                viewer_overlay_frame(dp).show(ui, |ui| {
+                    ui.set_width(pop_w);
+                    ui.horizontal(|ui| {
+                        draw_icon(ui, Icon::Monitor, 15.0, dp.accent_text);
+                        ui.label(
+                            RichText::new(text!(language, RemoteDisplays, stats.monitors.len()))
                                 .size(13.5)
                                 .strong()
-                                .color(Color32::WHITE),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_close_button(ui, dp, text!(language, Close)).clicked() {
-                                    close_popover = true;
-                                }
-                                if ui
-                                    .small_button(text!(language, RefreshDisplays))
-                                    .on_hover_text(text!(language, RefreshDisplaysHint))
-                                    .clicked()
-                                {
-                                    cmd_queue.push(ViewerCmd::RefreshMonitors);
-                                }
-                            });
+                                .color(dp.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon_close_button(ui, dp, text!(language, Close)).clicked() {
+                                close_popover = true;
+                            }
+                            if ui
+                                .small_button(text!(language, RefreshDisplays))
+                                .on_hover_text(text!(language, RefreshDisplaysHint))
+                                .clicked()
+                            {
+                                cmd_queue.push(ViewerCmd::RefreshMonitors);
+                            }
                         });
-                        ui.add_space(8.0);
+                    });
+                    ui.add_space(8.0);
 
-                        let map_size = Vec2::new(pop_w - 4.0, 120.0);
-                        let (map_rect, _) = ui.allocate_exact_size(map_size, Sense::hover());
-                        ui.painter().rect(
-                            map_rect,
-                            Rounding::same(10.0),
-                            Color32::from_rgb(10, 14, 22),
-                            Stroke::new(1.0_f32, Color32::from_rgb(35, 45, 65)),
+                    let map_size = Vec2::new(pop_w - 4.0, 120.0);
+                    let (map_rect, _) = ui.allocate_exact_size(map_size, Sense::hover());
+                    ui.painter().rect(
+                        map_rect,
+                        Rounding::same(RADIUS),
+                        dp.plate_bg,
+                        Stroke::new(1.0_f32, dp.card_border),
+                    );
+
+                    if !stats.monitors.is_empty() {
+                        let min_l = stats.monitors.iter().map(|m| m.left).min().unwrap_or(0) as f32;
+                        let min_t = stats.monitors.iter().map(|m| m.top).min().unwrap_or(0) as f32;
+                        let max_r = stats
+                            .monitors
+                            .iter()
+                            .map(|m| m.left + m.width as i32)
+                            .max()
+                            .unwrap_or(1920) as f32;
+                        let max_b = stats
+                            .monitors
+                            .iter()
+                            .map(|m| m.top + m.height as i32)
+                            .max()
+                            .unwrap_or(1080) as f32;
+                        let total_w = (max_r - min_l).max(1.0);
+                        let total_h = (max_b - min_t).max(1.0);
+                        let inner = map_rect.shrink(12.0);
+                        let scale = (inner.width() / total_w).min(inner.height() / total_h);
+                        let offset = egui::pos2(
+                            inner.center().x - (total_w * scale) * 0.5,
+                            inner.center().y - (total_h * scale) * 0.5,
                         );
 
-                        if !stats.monitors.is_empty() {
-                            let min_l =
-                                stats.monitors.iter().map(|m| m.left).min().unwrap_or(0) as f32;
-                            let min_t =
-                                stats.monitors.iter().map(|m| m.top).min().unwrap_or(0) as f32;
-                            let max_r = stats
-                                .monitors
-                                .iter()
-                                .map(|m| m.left + m.width as i32)
-                                .max()
-                                .unwrap_or(1920) as f32;
-                            let max_b = stats
-                                .monitors
-                                .iter()
-                                .map(|m| m.top + m.height as i32)
-                                .max()
-                                .unwrap_or(1080) as f32;
-                            let total_w = (max_r - min_l).max(1.0);
-                            let total_h = (max_b - min_t).max(1.0);
-                            let inner = map_rect.shrink(12.0);
-                            let scale = (inner.width() / total_w).min(inner.height() / total_h);
-                            let offset = egui::pos2(
-                                inner.center().x - (total_w * scale) * 0.5,
-                                inner.center().y - (total_h * scale) * 0.5,
-                            );
-
-                            for m in &stats.monitors {
-                                let r = egui::Rect::from_min_size(
-                                    egui::pos2(
-                                        offset.x + (m.left as f32 - min_l) * scale,
-                                        offset.y + (m.top as f32 - min_t) * scale,
-                                    ),
-                                    Vec2::new(
-                                        (m.width as f32 * scale).max(28.0),
-                                        (m.height as f32 * scale).max(22.0),
-                                    ),
-                                )
-                                .shrink(2.0);
-                                let resp = ui.interact(
-                                    r,
-                                    egui::Id::new(("mon_tile", m.index)),
-                                    Sense::click(),
-                                );
-                                let is_active = stats.active_monitor == m.index
-                                    || stats.active_monitor == ALL_MONITORS_INDEX;
-                                let fill = if stats.active_monitor == m.index {
-                                    Color32::from_rgb(37, 99, 235)
-                                } else if stats.active_monitor == ALL_MONITORS_INDEX {
-                                    Color32::from_rgb(30, 64, 130)
-                                } else if resp.hovered() {
-                                    Color32::from_rgb(36, 52, 82)
-                                } else {
-                                    Color32::from_rgb(22, 30, 46)
-                                };
-                                let stroke_col = if is_active {
-                                    Color32::from_rgb(147, 197, 253)
-                                } else if resp.hovered() {
-                                    Color32::from_rgb(96, 165, 250)
-                                } else {
-                                    Color32::from_rgb(60, 74, 102)
-                                };
-                                ui.painter().rect(
-                                    r,
-                                    Rounding::same(6.0),
-                                    fill,
-                                    Stroke::new(1.5_f32, stroke_col),
-                                );
-                                let clipped = ui.painter().with_clip_rect(r);
-                                clipped.text(
-                                    egui::pos2(r.center().x, r.center().y - 7.0),
-                                    Align2::CENTER_CENTER,
-                                    if m.is_primary {
-                                        text!(language, PrimaryScreen, m.index + 1)
-                                    } else {
-                                        text!(language, DisplayIndex, m.index + 1)
-                                    },
-                                    egui::FontId::proportional(12.5),
-                                    Color32::WHITE,
-                                );
-                                clipped.text(
-                                    egui::pos2(r.center().x, r.center().y + 9.0),
-                                    Align2::CENTER_CENTER,
-                                    format!("{}×{}", m.width, m.height),
-                                    egui::FontId::proportional(10.5),
-                                    Color32::from_rgb(203, 213, 225),
-                                );
-                                if resp
-                                    .on_hover_text(format!("{} ({}×{})", m.name, m.width, m.height))
-                                    .clicked()
-                                {
-                                    cmd_queue.push(ViewerCmd::SwitchMonitor(m.index));
-                                    close_popover = true;
-                                }
-                            }
-                        }
-
-                        if stats.monitors.len() > 1 {
-                            ui.add_space(8.0);
-                            let all_sel = stats.active_monitor == ALL_MONITORS_INDEX;
-                            let all_btn = egui::Button::new(
-                                RichText::new(text!(language, AllDisplaysWide))
-                                    .size(12.0)
-                                    .color(Color32::WHITE),
+                        for m in &stats.monitors {
+                            let r = egui::Rect::from_min_size(
+                                egui::pos2(
+                                    offset.x + (m.left as f32 - min_l) * scale,
+                                    offset.y + (m.top as f32 - min_t) * scale,
+                                ),
+                                Vec2::new(
+                                    (m.width as f32 * scale).max(28.0),
+                                    (m.height as f32 * scale).max(22.0),
+                                ),
                             )
-                            .fill(if all_sel {
-                                Color32::from_rgb(37, 99, 235)
+                            .shrink(2.0);
+                            let resp = ui.interact(
+                                r,
+                                egui::Id::new(("mon_tile", m.index)),
+                                Sense::click(),
+                            );
+                            let is_active = stats.active_monitor == m.index
+                                || stats.active_monitor == ALL_MONITORS_INDEX;
+                            let fill = if is_active {
+                                dp.accent_soft_bg
+                            } else if resp.hovered() {
+                                dp.hover_bg
                             } else {
-                                Color32::from_rgb(30, 42, 66)
-                            })
-                            .stroke(Stroke::NONE)
-                            .min_size(Vec2::new(ui.available_width(), 30.0))
-                            .rounding(Rounding::same(8.0));
-                            if ui.add(all_btn).clicked() {
-                                cmd_queue.push(ViewerCmd::SwitchMonitor(ALL_MONITORS_INDEX));
+                                dp.card_elevated
+                            };
+                            let stroke_col = if is_active {
+                                dp.accent_text
+                            } else if resp.hovered() {
+                                dp.input_focus
+                            } else {
+                                dp.card_border
+                            };
+                            ui.painter().rect(
+                                r,
+                                Rounding::same(RADIUS),
+                                fill,
+                                Stroke::new(1.5_f32, stroke_col),
+                            );
+                            let clipped = ui.painter().with_clip_rect(r);
+                            clipped.text(
+                                egui::pos2(r.center().x, r.center().y - 7.0),
+                                Align2::CENTER_CENTER,
+                                if m.is_primary {
+                                    text!(language, PrimaryScreen, m.index + 1)
+                                } else {
+                                    text!(language, DisplayIndex, m.index + 1)
+                                },
+                                egui::FontId::proportional(12.5),
+                                dp.text_primary,
+                            );
+                            clipped.text(
+                                egui::pos2(r.center().x, r.center().y + 9.0),
+                                Align2::CENTER_CENTER,
+                                format!("{}×{}", m.width, m.height),
+                                egui::FontId::proportional(10.5),
+                                dp.text_secondary,
+                            );
+                            if resp
+                                .on_hover_text(format!("{} ({}×{})", m.name, m.width, m.height))
+                                .clicked()
+                            {
+                                cmd_queue.push(ViewerCmd::SwitchMonitor(m.index));
                                 close_popover = true;
                             }
                         }
-                    });
+                    }
+
+                    if stats.monitors.len() > 1 {
+                        ui.add_space(8.0);
+                        let all_sel = stats.active_monitor == ALL_MONITORS_INDEX;
+                        let all_btn = egui::Button::new(
+                            RichText::new(text!(language, AllDisplaysWide))
+                                .size(12.0)
+                                .color(dp.text_primary),
+                        )
+                        .fill(if all_sel {
+                            dp.accent_soft_bg
+                        } else {
+                            dp.btn_secondary_bg
+                        })
+                        .stroke(Stroke::NONE)
+                        .min_size(Vec2::new(ui.available_width(), 30.0))
+                        .rounding(Rounding::same(RADIUS));
+                        if ui.add(all_btn).clicked() {
+                            cmd_queue.push(ViewerCmd::SwitchMonitor(ALL_MONITORS_INDEX));
+                            close_popover = true;
+                        }
+                    }
+                });
             });
 
         if close_popover {
             self.monitor_popover_open = false;
         }
     }
+}
+
+fn session_hotkeys(input: &egui::InputState) -> (bool, bool, bool, bool) {
+    let mut fullscreen = false;
+    let mut watch = false;
+    let mut next_monitor = false;
+    let mut disconnect = false;
+    for event in &input.events {
+        let egui::Event::Key {
+            key,
+            pressed,
+            repeat,
+            modifiers,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        let session_modifier = modifiers.ctrl && modifiers.alt;
+        // egui-winit turns the V key-down into a Paste event on Windows.
+        // The key-up still reports the chord, even with an empty clipboard.
+        match *key {
+            egui::Key::V if session_modifier && !pressed => watch = true,
+            egui::Key::F11 if *pressed && !repeat => fullscreen = true,
+            egui::Key::M if session_modifier && *pressed && !repeat => next_monitor = true,
+            egui::Key::D if session_modifier && *pressed && !repeat => disconnect = true,
+            _ => {}
+        }
+    }
+    (fullscreen, watch, next_monitor, disconnect)
 }
 
 fn session_icon(
@@ -886,35 +939,135 @@ fn session_icon(
     response.on_hover_text(hint).on_disabled_hover_text(hint)
 }
 
-fn render_session_identity(ui: &mut egui::Ui, p: Palette, language: Language, stats: &ViewerStats) {
+fn render_session_identity(
+    ui: &mut egui::Ui,
+    p: Palette,
+    language: Language,
+    stats: &ViewerStats,
+    reconnecting: Option<u32>,
+    overlay: bool,
+) {
     let width = ui.available_width();
     if width < 18.0 {
         return;
     }
-    let response = ui.horizontal(|ui| {
-        draw_icon(ui, Icon::Remote, 15.0, p.text_secondary);
-        if width >= 123.0 {
-            ui.label(
-                RichText::new(stats.target_id.to_grouped())
-                    .monospace()
-                    .size(12.0)
-                    .color(p.text_secondary),
+    let label = if width >= 235.0 && !stats.host_name.trim().is_empty() {
+        &stats.host_name
+    } else {
+        &stats.target_id.to_grouped()
+    };
+    let response = ui
+        .horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+            ui.painter().circle_filled(
+                rect.center(),
+                2.5,
+                if reconnecting.is_some() {
+                    p.warning
+                } else {
+                    p.success
+                },
             );
-        }
-    });
-    response.response.on_hover_ui(|ui| {
+            draw_icon(ui, Icon::Remote, 15.0, p.accent_text);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(label)
+                        .size(13.0)
+                        .strong()
+                        .color(p.text_primary),
+                )
+                .truncate(),
+            );
+        })
+        .response;
+    response.on_hover_ui(|ui| {
         ui.label(format!(
             "{} · {}",
             stats.host_name,
-            language.transport(stats.transport)
+            stats.target_id.to_grouped()
         ));
-        if stats.width > 0 && stats.height > 0 {
-            ui.label(format!(
-                "{}×{} · {:.0} FPS · {} ms",
-                stats.width, stats.height, stats.fps, stats.rtt_ms
-            ));
+        if let Some(attempt) = reconnecting {
+            ui.label(text!(language, AutoReconnect, attempt = attempt));
+        } else {
+            ui.label(text!(language, LiveSession));
+            ui.label(language.transport(stats.transport));
+        }
+        if reconnecting.is_none() && overlay {
+            ui.label(session_metrics(stats, true));
         }
     });
+}
+
+fn session_metrics(stats: &ViewerStats, wide: bool) -> String {
+    let mut values = Vec::with_capacity(3);
+    if wide && stats.width > 0 && stats.height > 0 {
+        values.push(format!("{}×{}", stats.width, stats.height));
+    }
+    if stats.fps.is_finite() && stats.fps > 0.0 {
+        values.push(format!("{:.0} FPS", stats.fps));
+    }
+    // Zero indicates no RTT sample has arrived yet.
+    if stats.rtt_ms > 0 {
+        values.push(format!("{} ms", stats.rtt_ms));
+    }
+    values.join("  ·  ")
+}
+
+fn render_session_status(
+    ctx: &egui::Context,
+    p: Palette,
+    language: Language,
+    stats: &ViewerStats,
+    reconnecting: Option<u32>,
+) {
+    egui::TopBottomPanel::bottom("viewer_session_status")
+        .exact_height(STATUS)
+        .frame(session_chrome(p).inner_margin(Margin::symmetric(MD, 0.0)))
+        .show(ctx, |ui| {
+            let bounds = ui.max_rect();
+            ui.painter().hline(
+                bounds.x_range(),
+                bounds.top() + 0.5,
+                Stroke::new(1.0_f32, p.hairline),
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), STATUS),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let (state, color) = if let Some(attempt) = reconnecting {
+                        ui.add(egui::Spinner::new().size(12.0).color(p.warning));
+                        let label = ui.label(
+                            RichText::new(text!(language, Reconnecting))
+                                .size(SMALL_TEXT)
+                                .color(p.warning_text),
+                        );
+                        label.on_hover_text(text!(language, AutoReconnect, attempt = attempt));
+                        (None, p.warning_text)
+                    } else {
+                        draw_icon(ui, Icon::Network, 13.0, p.text_muted);
+                        (Some(language.transport(stats.transport)), p.text_secondary)
+                    };
+                    if let Some(state) = state {
+                        ui.label(RichText::new(state).size(SMALL_TEXT).color(color));
+                        let available = ui.available_width();
+                        let metrics = session_metrics(stats, available >= 240.0);
+                        if !metrics.is_empty() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(metrics)
+                                            .size(SMALL_TEXT)
+                                            .monospace()
+                                            .color(p.text_secondary),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        }
+                    }
+                },
+            );
+        });
 }
 
 pub(super) fn spawn_viewer_wakeup_bridge(
@@ -980,4 +1133,30 @@ fn fit_rect(container: egui::Rect, content: Vec2) -> egui::Rect {
     }
     let scale = (container.width() / content.x).min(container.height() / content.y);
     egui::Rect::from_center_size(container.center(), content * scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_shortcut_survives_the_platform_paste_mapping() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: egui::Modifiers::NONE,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::V,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL | egui::Modifiers::ALT,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                assert_eq!(ctx.input(session_hotkeys), (false, true, false, false));
+            },
+        );
+    }
 }

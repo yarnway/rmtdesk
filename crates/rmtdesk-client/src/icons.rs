@@ -34,7 +34,8 @@ pub enum Icon {
     Fullscreen,
     ArrowRight,
     Folder,
-    Search,
+    Sidebar,
+    More,
 }
 
 /// Allocates a square slot and paints a crisp anti-aliased vector icon.
@@ -73,10 +74,7 @@ pub fn paint_brand_mark(painter: &Painter, rect: Rect, bg: Color32, accent_light
         fg,
     );
     painter.line_segment(
-        [
-            Pos2::new(cx, cy + s * 0.14),
-            Pos2::new(cx, cy + s * 0.24),
-        ],
+        [Pos2::new(cx, cy + s * 0.14), Pos2::new(cx, cy + s * 0.24)],
         fg,
     );
 
@@ -100,7 +98,12 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let s = rect.width().min(rect.height());
     let sw = (s * 0.105).clamp(1.25, 2.2);
     let stroke = Stroke::new(sw, color);
-    let p = |nx: f32, ny: f32| Pos2::new(rect.left() + nx * rect.width(), rect.top() + ny * rect.height());
+    let p = |nx: f32, ny: f32| {
+        Pos2::new(
+            rect.left() + nx * rect.width(),
+            rect.top() + ny * rect.height(),
+        )
+    };
 
     match icon {
         Icon::Remote | Icon::Monitor => {
@@ -136,7 +139,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 let a = (i as f32) * (PI / 4.0);
                 let (sin_a, cos_a) = a.sin_cos();
                 let p0 = Pos2::new(c.x + cos_a * outer_r * 0.78, c.y + sin_a * outer_r * 0.78);
-                let p1 = Pos2::new(c.x + cos_a * (outer_r + sw * 0.55), c.y + sin_a * (outer_r + sw * 0.55));
+                let p1 = Pos2::new(
+                    c.x + cos_a * (outer_r + sw * 0.55),
+                    c.y + sin_a * (outer_r + sw * 0.55),
+                );
                 painter.line_segment([p0, p1], Stroke::new(sw * 1.15, color));
             }
         }
@@ -189,7 +195,13 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Copy => {
             let front = Rect::from_min_max(p(0.34, 0.34), p(0.86, 0.86));
             painter.rect_stroke(front, Rounding::same(s * 0.10), stroke);
-            let pts = vec![p(0.66, 0.34), p(0.66, 0.16), p(0.16, 0.16), p(0.16, 0.66), p(0.34, 0.66)];
+            let pts = vec![
+                p(0.66, 0.34),
+                p(0.66, 0.16),
+                p(0.16, 0.16),
+                p(0.16, 0.66),
+                p(0.34, 0.66),
+            ];
             painter.add(egui::Shape::line(pts, stroke));
         }
         Icon::Refresh => {
@@ -277,7 +289,13 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([p(0.18, 0.82), p(0.82, 0.82)], stroke);
         }
         Icon::ExternalLink => {
-            let pts = vec![p(0.48, 0.22), p(0.18, 0.22), p(0.18, 0.82), p(0.78, 0.82), p(0.78, 0.52)];
+            let pts = vec![
+                p(0.48, 0.22),
+                p(0.18, 0.22),
+                p(0.18, 0.82),
+                p(0.78, 0.82),
+                p(0.78, 0.52),
+            ];
             painter.add(egui::Shape::line(pts, stroke));
             painter.line_segment([p(0.48, 0.52), p(0.84, 0.16)], stroke);
             painter.line_segment([p(0.62, 0.16), p(0.84, 0.16)], stroke);
@@ -293,8 +311,22 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 p(0.14, 0.62),
             ];
             painter.add(egui::Shape::closed_line(spk, stroke));
-            draw_arc(painter, p(0.56, 0.50), s * 0.18, -0.35 * PI, 0.35 * PI, stroke);
-            draw_arc(painter, p(0.56, 0.50), s * 0.30, -0.38 * PI, 0.38 * PI, stroke);
+            draw_arc(
+                painter,
+                p(0.56, 0.50),
+                s * 0.18,
+                -0.35 * PI,
+                0.35 * PI,
+                stroke,
+            );
+            draw_arc(
+                painter,
+                p(0.56, 0.50),
+                s * 0.30,
+                -0.38 * PI,
+                0.38 * PI,
+                stroke,
+            );
         }
         Icon::VolumeOff => {
             let spk = vec![
@@ -337,7 +369,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 (0.84, 0.66, 0.84, 0.84, 0.66, 0.84),
                 (0.34, 0.84, 0.16, 0.84, 0.16, 0.66),
             ] {
-                painter.add(egui::Shape::line(vec![p(ax, ay), p(bx, by), p(cx, cy)], stroke));
+                painter.add(egui::Shape::line(
+                    vec![p(ax, ay), p(bx, by), p(cx, cy)],
+                    stroke,
+                ));
             }
         }
         Icon::ArrowRight => {
@@ -356,14 +391,31 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ];
             painter.add(egui::Shape::closed_line(pts, stroke));
         }
-        Icon::Search => {
-            painter.circle_stroke(p(0.44, 0.44), s * 0.26, stroke);
-            painter.line_segment([p(0.64, 0.64), p(0.86, 0.86)], stroke);
+        Icon::Sidebar => {
+            let bounds = rect.shrink(s * 0.12);
+            painter.rect_stroke(bounds, Rounding::same(s * 0.12), stroke);
+            let x = bounds.left() + bounds.width() * 0.35;
+            painter.line_segment(
+                [Pos2::new(x, bounds.top()), Pos2::new(x, bounds.bottom())],
+                stroke,
+            );
+        }
+        Icon::More => {
+            for offset in [-0.24, 0.0, 0.24] {
+                painter.circle_filled(rect.center() + Vec2::new(offset * s, 0.0), s * 0.065, color);
+            }
         }
     }
 }
 
-fn draw_arc(painter: &Painter, center: Pos2, radius: f32, start_rad: f32, end_rad: f32, stroke: Stroke) {
+fn draw_arc(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    start_rad: f32,
+    end_rad: f32,
+    stroke: Stroke,
+) {
     let steps = 16usize;
     let pts: Vec<Pos2> = (0..=steps)
         .map(|i| {

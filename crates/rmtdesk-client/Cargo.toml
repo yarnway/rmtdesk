@@ -20,3 +20,6 @@ rmtdesk-ffi.workspace = true
 rmtdesk-net.workspace = true
 rmtdesk-proto.workspace = true
 rmtdesk-server = { path = "../rmtdesk-server" }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"

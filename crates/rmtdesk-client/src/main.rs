@@ -20,7 +20,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{
+    fmt::{
+        format::Writer,
+        time::{FormatTime, SystemTime as UtcLogClock},
+    },
+    EnvFilter,
+};
 
 use rmtdesk_ffi::platform::{
     activate_existing_window, init_dpi_awareness, show_error_dialog, SingleInstanceGuard,
@@ -147,6 +153,13 @@ fn init_logging(data_dir: &Path) {
     }
 }
 
+fn utc_log_timestamp() -> String {
+    let mut timestamp = String::new();
+    // Reuse the same ISO 8601 UTC clock as the regular tracing logs.
+    let _ = UtcLogClock.format_time(&mut Writer::new(&mut timestamp));
+    timestamp
+}
+
 fn install_panic_hook(data_dir: PathBuf, language: Language) {
     static PANIC_DIALOG_SHOWN: AtomicBool = AtomicBool::new(false);
     let crash_path = data_dir.join("crash.log");
@@ -170,8 +183,8 @@ fn install_panic_hook(data_dir: PathBuf, language: Language) {
         {
             let _ = writeln!(
                 f,
-                "=== CRASH ({:?}) ===\n{info}\n\nBacktrace:\n{bt}\n",
-                std::time::SystemTime::now()
+                "=== CRASH ({}) ===\n{info}\n\nBacktrace:\n{bt}\n",
+                utc_log_timestamp()
             );
         }
         eprintln!("{msg}");
@@ -179,6 +192,13 @@ fn install_panic_hook(data_dir: PathBuf, language: Language) {
             show_error_dialog(text!(language, CrashTitle), &msg);
         }
     }));
+}
+
+#[cfg(test)]
+#[test]
+fn crash_timestamps_carry_an_explicit_utc_offset() {
+    let stamp = utc_log_timestamp();
+    assert!(stamp.contains('T') && stamp.ends_with('Z'), "{stamp}");
 }
 
 fn main() -> eframe::Result<()> {

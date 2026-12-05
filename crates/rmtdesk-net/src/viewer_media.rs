@@ -28,6 +28,30 @@ struct EncodedVideoFrame {
     queued_at: Instant,
 }
 
+#[derive(Default)]
+struct VideoTimeline {
+    previous: Option<(u64, Instant)>,
+    elapsed: Duration,
+}
+
+impl VideoTimeline {
+    fn timestamp_100ns(&mut self, peer_ms: u64, queued_at: Instant) -> i64 {
+        if let Some((previous_ms, previous_at)) = self.previous.replace((peer_ms, queued_at)) {
+            let local_gap = queued_at.saturating_duration_since(previous_at);
+            // Older hosts use their wall clock for frame timestamps. Preserve ordinary
+            // capture spacing, but recover from backward steps and abrupt forward jumps.
+            let gap = peer_ms
+                .checked_sub(previous_ms)
+                .filter(|&ms| ms != 0)
+                .map(Duration::from_millis)
+                .filter(|&gap| gap <= local_gap.saturating_add(Duration::from_secs(1)))
+                .unwrap_or_else(|| local_gap.max(Duration::from_millis(1)));
+            self.elapsed = self.elapsed.saturating_add(gap);
+        }
+        i64::try_from(self.elapsed.as_nanos() / 100).unwrap_or(i64::MAX)
+    }
+}
+
 pub(crate) struct ViewerMedia {
     video_tx: SyncSender<EncodedVideoFrame>,
     video_thread: JoinHandle<()>,
@@ -60,11 +84,10 @@ impl ViewerMedia {
                 if ready_tx.send(Ok(())).is_err() {
                     return;
                 }
+                let mut timeline = VideoTimeline::default();
                 while let Ok(frame) = video_rx.recv() {
                     let started_at = Instant::now();
-                    let timestamp = i64::try_from(frame.timestamp_ms)
-                        .unwrap_or(i64::MAX)
-                        .saturating_mul(10_000);
+                    let timestamp = timeline.timestamp_100ns(frame.timestamp_ms, frame.queued_at);
                     match decoder.decode_rgba(&frame.data, timestamp) {
                         Ok(decoded) => {
                             if frame_tx.receiver_count() == 0 {
@@ -187,5 +210,27 @@ fn play_audio(rx: mpsc::Receiver<Vec<u8>>, muted: Arc<AtomicBool>, volume: Arc<A
                 retry_at = Instant::now() + Duration::from_secs(1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_timeline_recovers_from_a_legacy_hosts_clock_adjustments() {
+        let start = Instant::now();
+        let mut timeline = VideoTimeline::default();
+        let mut pts = |peer_ms, queued_ms| {
+            timeline.timestamp_100ns(peer_ms, start + Duration::from_millis(queued_ms)) / 10_000
+        };
+        let epoch = 1_800_000_000_000;
+        assert_eq!(pts(epoch, 0), 0);
+        assert_eq!(pts(epoch + 16, 20), 16);
+        assert_eq!(pts(epoch - 3_600_000, 40), 36);
+        assert_eq!(pts(epoch + 7_200_000, 60), 56);
+        assert_eq!(pts(epoch + 7_200_016, 80), 72);
+        assert_eq!(pts(epoch + 7_200_016, 80), 73);
+        assert_eq!(pts(epoch + 7_203_016, 3_080), 3_073);
     }
 }

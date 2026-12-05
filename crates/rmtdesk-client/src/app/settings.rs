@@ -11,12 +11,12 @@ use rmtdesk_net::file_transfer::default_receive_dir;
 use rmtdesk_net::proxy::ProxyMode;
 use rmtdesk_proto::invite::{CodeVerificationKind, ConnectAuthMode};
 
-use crate::config::MacKeyMapping;
+use crate::config::{MacKeyMapping, ThemeMode};
 use crate::icons::{draw_icon, Icon};
 use crate::theme::{
-    apply_theme, brand_badge, card_header, hairline_divider, icon_pill_button, icon_segmented_tabs,
-    inset_plate, primary_button, segmented_tabs, settings_row, status_pill, surface_card,
-    toggle_row, Palette,
+    apply_appearance, brand_badge, card_header, hairline_divider, icon_pill_button,
+    icon_segmented_tabs, inset_plate, primary_button, segmented_tabs, settings_row, status_pill,
+    surface_card, toggle_row, Palette, MD, RADIUS, SM, XS,
 };
 use crate::updater::{
     spawn_check_update, spawn_download_update, ReleaseInstaller, UpdateError, UpdateState,
@@ -43,45 +43,72 @@ impl RmtDeskApp {
     ) {
         let language = self.config.language;
         let has_update = self.has_pending_update();
-        icon_segmented_tabs(
-            ui,
-            p,
-            &mut self.settings_tab,
-            &[
-                (
-                    SettingsTab::General,
-                    Icon::Sliders,
-                    text!(language, General),
-                    false,
-                ),
-                (
-                    SettingsTab::Security,
-                    Icon::Shield,
-                    text!(language, Security),
-                    false,
-                ),
-                (
-                    SettingsTab::Keyboard,
-                    Icon::Keyboard,
-                    text!(language, Keyboard),
-                    false,
-                ),
-                (
-                    SettingsTab::Network,
-                    Icon::Network,
-                    text!(language, Network),
-                    false,
-                ),
-                (
-                    SettingsTab::About,
-                    Icon::Info,
-                    text!(language, About),
-                    has_update,
-                ),
-            ],
-        );
-        ui.add_space(16.0);
+        let categories = [
+            (
+                SettingsTab::General,
+                Icon::Sliders,
+                text!(language, General),
+                false,
+            ),
+            (
+                SettingsTab::Security,
+                Icon::Shield,
+                text!(language, Security),
+                false,
+            ),
+            (
+                SettingsTab::Keyboard,
+                Icon::Keyboard,
+                text!(language, Keyboard),
+                false,
+            ),
+            (
+                SettingsTab::Network,
+                Icon::Network,
+                text!(language, Network),
+                false,
+            ),
+            (
+                SettingsTab::About,
+                Icon::Info,
+                text!(language, About),
+                has_update,
+            ),
+        ];
+        if ui.available_width() >= 720.0 {
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(144.0, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        for (tab, icon, label, badge) in categories {
+                            if crate::theme::nav_item_button(
+                                ui,
+                                p,
+                                icon,
+                                label,
+                                self.settings_tab == tab,
+                                badge,
+                                144.0,
+                            )
+                            .clicked()
+                            {
+                                self.settings_tab = tab;
+                            }
+                        }
+                    },
+                );
+                ui.add_space(XS);
+                ui.vertical(|ui| self.render_settings_category(ctx, ui, p));
+            });
+        } else {
+            icon_segmented_tabs(ui, p, &mut self.settings_tab, &categories);
+            ui.add_space(MD);
+            self.render_settings_category(ctx, ui, p);
+        }
+    }
 
+    fn render_settings_category(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: Palette) {
         match self.settings_tab {
             SettingsTab::General => self.render_settings_general(ctx, ui, p),
             SettingsTab::Security => self.render_settings_security(ui, p),
@@ -93,6 +120,14 @@ impl RmtDeskApp {
 
     fn render_settings_general(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: Palette) {
         surface_card(p).show(ui, |ui| {
+            card_header(
+                ui,
+                p,
+                Icon::Monitor,
+                text!(self.config.language, Appearance),
+                None,
+            );
+            ui.add_space(SM);
             let previous = self.config.language;
             if settings_row(ui, p, text!(previous, Language), None, |ui| {
                 segmented_tabs(
@@ -117,6 +152,26 @@ impl RmtDeskApp {
                     self.show_error(text!(previous, SaveFailed));
                 }
             }
+            ui.add_space(XS);
+            hairline_divider(ui, p.hairline);
+            ui.add_space(XS);
+            settings_row(ui, p, text!(self.config.language, Theme), None, |ui| {
+                let mut mode = self.config.appearance();
+                if segmented_tabs(
+                    ui,
+                    p,
+                    &mut mode,
+                    &[
+                        (ThemeMode::System, text!(self.config.language, FollowSystem)),
+                        (ThemeMode::Light, text!(self.config.language, Light)),
+                        (ThemeMode::Dark, text!(self.config.language, Dark)),
+                    ],
+                ) {
+                    self.config.set_appearance(mode);
+                    apply_appearance(ctx, mode);
+                    self.persist_config();
+                }
+            });
         });
         ui.add_space(6.0);
 
@@ -128,7 +183,7 @@ impl RmtDeskApp {
                 text!(self.config.language, StartupAndSystem),
                 None,
             );
-            ui.add_space(14.0);
+            ui.add_space(SM);
 
             let mut dirty = false;
             if toggle_row(
@@ -149,9 +204,9 @@ impl RmtDeskApp {
                 }
             }
 
-            ui.add_space(10.0);
+            ui.add_space(XS);
             hairline_divider(ui, p.hairline);
-            ui.add_space(10.0);
+            ui.add_space(XS);
 
             if toggle_row(
                 ui,
@@ -164,9 +219,9 @@ impl RmtDeskApp {
                 dirty = true;
             }
 
-            ui.add_space(10.0);
+            ui.add_space(XS);
             hairline_divider(ui, p.hairline);
-            ui.add_space(10.0);
+            ui.add_space(XS);
 
             if toggle_row(
                 ui,
@@ -190,32 +245,11 @@ impl RmtDeskApp {
                 ui,
                 p,
                 Icon::Monitor,
-                text!(self.config.language, AppearanceAndRemote),
+                text!(self.config.language, RemotePreferences),
                 None,
             );
             ui.add_space(12.0);
             let mut dirty = false;
-
-            settings_row(ui, p, text!(self.config.language, Theme), None, |ui| {
-                let mut dark_mode = self.config.dark_mode;
-                if segmented_tabs(
-                    ui,
-                    p,
-                    &mut dark_mode,
-                    &[
-                        (true, text!(self.config.language, Dark)),
-                        (false, text!(self.config.language, Light)),
-                    ],
-                ) {
-                    self.config.dark_mode = dark_mode;
-                    apply_theme(ctx, dark_mode);
-                    dirty = true;
-                }
-            });
-
-            ui.add_space(10.0);
-            hairline_divider(ui, p.hairline);
-            ui.add_space(10.0);
 
             if toggle_row(
                 ui,
@@ -227,9 +261,9 @@ impl RmtDeskApp {
                 dirty = true;
             }
 
-            ui.add_space(10.0);
+            ui.add_space(XS);
             hairline_divider(ui, p.hairline);
-            ui.add_space(10.0);
+            ui.add_space(XS);
 
             if toggle_row(
                 ui,
@@ -344,7 +378,7 @@ impl RmtDeskApp {
                 text!(language, RemoteAccessSecurity),
                 Some(text!(language, RemoteAccessSecurityInfo)),
             );
-            ui.add_space(14.0);
+            ui.add_space(SM);
 
             let mut dirty = false;
 
@@ -485,9 +519,9 @@ impl RmtDeskApp {
                 dirty = true;
             }
 
-            ui.add_space(10.0);
+            ui.add_space(XS);
             hairline_divider(ui, p.hairline);
-            ui.add_space(10.0);
+            ui.add_space(XS);
 
             if toggle_row(
                 ui,
@@ -524,7 +558,7 @@ impl RmtDeskApp {
                             Frame::none()
                                 .fill(p.btn_secondary_bg)
                                 .stroke(Stroke::new(1.0_f32, p.btn_secondary_border))
-                                .rounding(Rounding::same(6.0))
+                                .rounding(Rounding::same(RADIUS))
                                 .inner_margin(Margin::symmetric(8.0, 2.0))
                                 .show(ui, |ui| {
                                     ui.label(
@@ -579,23 +613,26 @@ impl RmtDeskApp {
     fn render_settings_network(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: Palette) {
         let language = self.config.language;
         let old_mode = self.config.proxy_mode;
+        let testing_service = self.service_check_pending();
         surface_card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             card_header(ui, p, Icon::Network, text!(language, ProxySettings), None);
-            ui.add_space(12.0);
+            ui.add_space(SM);
             settings_row(ui, p, text!(language, ProxyMode), None, |ui| {
-                egui::ComboBox::from_id_salt("settings_proxy_mode")
-                    .width(164.0)
-                    .selected_text(language.proxy_mode(self.config.proxy_mode))
-                    .show_ui(ui, |ui| {
-                        for mode in [ProxyMode::Direct, ProxyMode::System] {
-                            ui.selectable_value(
-                                &mut self.config.proxy_mode,
-                                mode,
-                                language.proxy_mode(mode),
-                            );
-                        }
-                    });
+                ui.add_enabled_ui(!testing_service, |ui| {
+                    egui::ComboBox::from_id_salt("settings_proxy_mode")
+                        .width(164.0)
+                        .selected_text(language.proxy_mode(self.config.proxy_mode))
+                        .show_ui(ui, |ui| {
+                            for mode in [ProxyMode::Direct, ProxyMode::System] {
+                                ui.selectable_value(
+                                    &mut self.config.proxy_mode,
+                                    mode,
+                                    language.proxy_mode(mode),
+                                );
+                            }
+                        });
+                });
             });
         });
         if old_mode != self.config.proxy_mode {
@@ -604,6 +641,8 @@ impl RmtDeskApp {
                 self.reconnect_signaling(ctx);
             }
         }
+        ui.add_space(SM);
+        self.render_service_setup(ctx, ui, p);
     }
 
     fn render_settings_about(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: Palette) {

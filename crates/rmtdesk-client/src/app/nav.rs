@@ -1,5 +1,6 @@
 use super::session_ui::{connection_error, session_heading, session_modal};
 use super::*;
+use crate::theme::{shell_glass, CONTROL, MD, SM, TITLE_TEXT, TOOLBAR, XS};
 
 impl RmtDeskApp {
     pub(super) fn signaling_badge_info(
@@ -47,186 +48,230 @@ impl RmtDeskApp {
             .unwrap_or(false)
     }
 
-    pub(super) fn render_compact_top_nav(&mut self, ctx: &egui::Context, p: Palette) {
-        let frame = Frame::none()
-            .fill(p.rail_bg)
-            .stroke(Stroke::new(1.0_f32, p.rail_border))
-            .inner_margin(Margin::symmetric(14.0, 5.0));
-        egui::TopBottomPanel::top("compact_top_nav")
-            .frame(frame)
-            .show(ctx, |ui| {
-                if self.close_confirm_open || self.pending_consent.is_some() {
-                    ui.disable();
-                }
-                ui.horizontal_wrapped(|ui| {
-                    self.render_nav_brand(ui, p, 16.0);
-                    for (tab, icon, label) in [
-                        (
-                            NavTab::Remote,
-                            Icon::Remote,
-                            text!(self.config.language, RemoteAccess),
-                        ),
-                        (
-                            NavTab::Devices,
-                            Icon::Devices,
-                            text!(self.config.language, MyDevices),
-                        ),
-                    ] {
-                        if ui
-                            .add_enabled_ui(self.viewer.is_none(), |ui| {
-                                icon_pill_button(ui, p, icon, label, self.nav_tab == tab)
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            self.nav_tab = tab;
-                        }
-                    }
-                });
-            });
-        egui::TopBottomPanel::bottom("compact_bottom_nav")
-            .frame(frame)
-            .show(ctx, |ui| {
-                if self.close_confirm_open || self.pending_consent.is_some() {
-                    ui.disable();
-                }
-                ui.add_enabled_ui(self.viewer.is_none(), |ui| {
-                    ui.horizontal(|ui| self.render_secondary_nav(ui, p, false));
-                });
-            });
+    pub(super) fn handle_workspace_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.viewer.is_some()
+            || self.close_confirm_open
+            || self.pending_consent.is_some()
+            || self.editing_device.is_some()
+        {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            self.nav_tab = NavTab::Remote;
+            self.focus_quick_connect = true;
+            self.connection_form.focus_code = false;
+        }
     }
 
-    pub(super) fn render_nav_rail(&mut self, ctx: &egui::Context, p: Palette) {
-        egui::SidePanel::left("nav_rail")
-            .resizable(false)
-            .exact_width(196.0)
-            .frame(
-                Frame::none()
-                    .fill(p.rail_bg)
-                    .stroke(Stroke::new(1.0_f32, p.rail_border))
-                    .inner_margin(Margin::symmetric(14.0, 20.0)),
-            )
+    pub(super) fn render_workspace_bar(&mut self, ctx: &egui::Context, p: Palette) {
+        let language = self.config.language;
+        let narrow = ctx.screen_rect().width() < 720.0;
+        egui::TopBottomPanel::top("workspace_toolbar")
+            .exact_height(TOOLBAR)
+            .frame(shell_glass(p).inner_margin(Margin::symmetric(MD, 0.0)))
             .show(ctx, |ui| {
-                if self.close_confirm_open || self.pending_consent.is_some() {
+                if self.close_confirm_open
+                    || self.pending_consent.is_some()
+                    || self.editing_device.is_some()
+                {
                     ui.disable();
                 }
-                self.render_nav_brand(ui, p, 19.0);
-                ui.add_space(18.0);
-                for (tab, icon, label) in [
-                    (
-                        NavTab::Remote,
-                        Icon::Remote,
-                        text!(self.config.language, RemoteAccess),
-                    ),
-                    (
-                        NavTab::Devices,
-                        Icon::Devices,
-                        text!(self.config.language, MyDevices),
-                    ),
-                ] {
-                    if ui
-                        .add_enabled_ui(self.viewer.is_none(), |ui| {
-                            nav_item_button(ui, p, icon, label, self.nav_tab == tab, false, 168.0)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        self.nav_tab = tab;
-                    }
-                }
-                let bounds = ui.max_rect();
-                let footer_height = 41.0 + ui.spacing().item_spacing.y;
-                let footer = egui::Rect::from_min_max(
-                    egui::pos2(bounds.left(), bounds.bottom() - footer_height),
-                    bounds.right_bottom(),
+                let border = ui.max_rect();
+                ui.painter().hline(
+                    border.x_range(),
+                    border.bottom() - 0.5,
+                    Stroke::new(1.0_f32, p.rail_border),
                 );
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(footer)
-                        .layout(Layout::top_down(Align::LEFT)),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), TOOLBAR),
+                    Layout::left_to_right(Align::Center),
                     |ui| {
-                        hairline_divider(ui, p.hairline);
-                        ui.add_enabled_ui(self.viewer.is_none(), |ui| {
-                            self.render_secondary_nav(ui, p, true);
-                        });
+                        if !narrow {
+                            let tip = text!(language, ToggleSidebar);
+                            let response =
+                                icon_pill_button(ui, p, Icon::Sidebar, "", self.rail_collapsed)
+                                    .on_hover_text(tip);
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    ui.is_enabled(),
+                                    tip,
+                                )
+                            });
+                            if response.clicked() {
+                                self.rail_collapsed = !self.rail_collapsed;
+                            }
+                            ui.add_space(XS);
+                        }
+                        ui.label(
+                            RichText::new("RMTDesk")
+                                .size(TITLE_TEXT)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        let (dot, status, bg, fg) = self.signaling_badge_info(p);
+                        status_pill(ui, dot, status, bg, fg);
                     },
                 );
             });
     }
 
-    pub(super) fn render_nav_brand(&self, ui: &mut egui::Ui, p: Palette, name_size: f32) {
-        let (dot, status, pill_bg, pill_fg) = self.signaling_badge_info(p);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(
-                RichText::new("RMTDesk")
-                    .size(name_size)
-                    .strong()
-                    .color(p.text_primary),
-            );
-            status_pill(ui, dot, status, pill_bg, pill_fg);
+    fn workspace_tabs(&self) -> [(NavTab, Icon, &'static str); 3] {
+        let language = self.config.language;
+        [
+            (NavTab::Remote, Icon::Remote, text!(language, RemoteAccess)),
+            (NavTab::Devices, Icon::Devices, text!(language, MyDevices)),
+            (NavTab::Settings, Icon::Settings, text!(language, Settings)),
+        ]
+    }
+
+    pub(super) fn render_workspace_nav(&mut self, ctx: &egui::Context, p: Palette) {
+        let inactive = self.viewer.is_some()
+            || self.close_confirm_open
+            || self.pending_consent.is_some()
+            || self.editing_device.is_some();
+        let tabs = self.workspace_tabs();
+        let has_update = self.has_pending_update();
+        let language = self.config.language;
+        if ctx.screen_rect().width() < 720.0 {
+            egui::TopBottomPanel::top("workspace_compact_nav")
+                .frame(shell_glass(p).inner_margin(Margin::symmetric(MD, XS)))
+                .show(ctx, |ui| {
+                    let icon_only = ui.available_width() < 324.0;
+                    ui.add_enabled_ui(!inactive, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for (tab, icon, label) in tabs {
+                                let label = if tab == NavTab::Settings && has_update {
+                                    text!(language, SettingsUpdate)
+                                } else {
+                                    label
+                                };
+                                let response = icon_pill_button(
+                                    ui,
+                                    p,
+                                    icon,
+                                    if icon_only { "" } else { label },
+                                    self.nav_tab == tab,
+                                );
+                                if icon_only {
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Button,
+                                            ui.is_enabled(),
+                                            label,
+                                        )
+                                    });
+                                }
+                                if response.on_hover_text(label).clicked() {
+                                    self.nav_tab = tab;
+                                }
+                            }
+                        });
+                    });
+                });
+            return;
+        }
+
+        let collapsed = self.rail_collapsed;
+        let frame = shell_glass(p).inner_margin(Margin::symmetric(SM, SM));
+        if collapsed {
+            egui::SidePanel::left("workspace_rail_collapsed")
+                .exact_width(52.0)
+                .frame(frame)
+        } else {
+            egui::SidePanel::left("workspace_rail")
+                .default_width(204.0)
+                .width_range(188.0..=236.0)
+                .resizable(true)
+                .frame(frame)
+        }
+        .show(ctx, |ui| {
+            if inactive {
+                ui.disable();
+            }
+            ui.set_min_width(ui.available_width());
+            let nav = |ui: &mut egui::Ui, tab, icon, label, selected| {
+                if collapsed {
+                    let response = icon_pill_button(ui, p, icon, "", selected).on_hover_text(label);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+                    });
+                    if has_update && tab == NavTab::Settings {
+                        ui.painter().circle_filled(
+                            response.rect.right_top() + Vec2::new(-5.0, 5.0),
+                            2.5,
+                            p.accent_text,
+                        );
+                    }
+                    response.clicked()
+                } else {
+                    nav_item_button(
+                        ui,
+                        p,
+                        icon,
+                        label,
+                        selected,
+                        has_update && tab == NavTab::Settings,
+                        ui.available_width(),
+                    )
+                    .clicked()
+                }
+            };
+            for (tab, icon, label) in tabs.into_iter().take(2) {
+                if nav(ui, tab, icon, label, self.nav_tab == tab) {
+                    self.nav_tab = tab;
+                }
+            }
+
+            if !collapsed && !self.config.recent_devices.is_empty() && ui.available_height() > 140.0
+            {
+                ui.add_space(SM);
+                hairline_divider(ui, p.hairline);
+                self.render_sidebar_devices(ui, p);
+            }
+
+            ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                let (tab, icon, label) = tabs[2];
+                if nav(ui, tab, icon, label, self.nav_tab == tab) {
+                    self.nav_tab = tab;
+                }
+                hairline_divider(ui, p.hairline);
+            });
         });
     }
 
-    pub(super) fn render_secondary_nav(&mut self, ui: &mut egui::Ui, p: Palette, rail: bool) {
-        let selected = self.nav_tab == NavTab::Settings;
-        let has_update = self.has_pending_update();
-        let response = if rail {
-            nav_item_button(
-                ui,
-                p,
-                Icon::Settings,
-                text!(self.config.language, Settings),
-                selected,
-                has_update,
-                168.0,
-            )
-        } else {
-            let label = if has_update {
-                text!(self.config.language, SettingsUpdate)
-            } else {
-                text!(self.config.language, Settings)
+    pub(super) fn render_main_header(&self, ui: &mut egui::Ui, p: Palette) {
+        // The compact navigation already names the connection page. Keep the
+        // connect button visible at the minimum supported window height.
+        if self.nav_tab != NavTab::Remote || ui.ctx().screen_rect().height() >= 425.0 {
+            let language = self.config.language;
+            let title = match self.nav_tab {
+                NavTab::Remote => text!(language, RemoteAccess),
+                NavTab::Devices => text!(language, MyDevices),
+                NavTab::Settings => text!(language, Settings),
             };
-            icon_pill_button(ui, p, Icon::Settings, label, selected)
-        };
-        if response.clicked() {
-            self.nav_tab = NavTab::Settings;
-        }
-    }
-
-    pub(super) fn render_main_header(&mut self, ui: &mut egui::Ui, p: Palette) {
-        let language = self.config.language;
-        let title = match self.nav_tab {
-            NavTab::Remote => text!(language, RemoteAccess),
-            NavTab::Devices => text!(language, MyDevices),
-            NavTab::Settings => text!(language, Settings),
-        };
-        let compact = ui.ctx().screen_rect().height() < 500.0;
-        ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width(), 32.0),
-            Layout::right_to_left(Align::Center),
-            |ui| {
-                if self.nav_tab == NavTab::Remote {
-                    self.render_service_button(ui, p);
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), CONTROL),
+                Layout::left_to_right(Align::Center),
+                |ui| {
                     ui.label(
                         RichText::new(title)
-                            .size(if compact { 22.0 } else { 26.0 })
+                            .size(TITLE_TEXT)
                             .strong()
                             .color(p.text_primary),
                     );
-                });
-            },
-        );
+                },
+            );
+        }
         if let Some(notice) = self
             .notice
             .as_ref()
             .filter(|notice| Instant::now() < notice.expires_at)
         {
-            connection_error(ui, p, &peer_notice(language, &notice.message));
+            let message = peer_notice(self.config.language, &notice.message);
+            connection_error(ui, p, &message);
         }
-        ui.add_space(if compact { 5.0 } else { 9.0 });
+        ui.add_space(XS);
     }
 
     pub(super) fn render_close_confirm_modal(&mut self, ctx: &egui::Context, p: Palette) {

@@ -1,12 +1,12 @@
 use std::net::{IpAddr, SocketAddr};
 
 use rmtdesk_net::cloud::{is_cloud_address, normalize_cloud_address};
-use rmtdesk_net::proxy::is_loopback_server;
 use rmtdesk_net::signaling_client::{probe_server_with_identity, ServerProbeError};
 use rmtdesk_proto::signaling::DEFAULT_SERVER_PORT;
 use tokio::sync::oneshot;
 
 use super::*;
+use crate::theme::{CONTROL, FIELD, SM, SMALL_TEXT, XS};
 
 pub(super) struct ServiceSetup {
     address: String,
@@ -23,7 +23,7 @@ struct PendingCheck {
 
 impl ServiceSetup {
     fn new(config: &AppConfig) -> Self {
-        let shared = !is_loopback_server(&config.server_addr);
+        let shared = !config.uses_embedded_server();
         Self {
             address: if shared {
                 config.server_addr.clone()
@@ -42,27 +42,10 @@ impl ServiceSetup {
 }
 
 impl RmtDeskApp {
-    pub(super) fn render_service_button(&mut self, ui: &mut egui::Ui, p: Palette) {
-        let language = self.config.language;
-        let expanded = self.service_setup.is_some();
-        let response = ui
-            .add_enabled_ui(self.viewer.is_none(), |ui| {
-                icon_pill_button(
-                    ui,
-                    p,
-                    Icon::Network,
-                    text!(language, PublicNetworkAccess),
-                    expanded,
-                )
-            })
-            .inner;
-        if response.clicked() {
-            self.service_setup = if expanded {
-                None
-            } else {
-                Some(ServiceSetup::new(&self.config))
-            };
-        }
+    pub(super) fn service_check_pending(&self) -> bool {
+        self.service_setup
+            .as_ref()
+            .is_some_and(|setup| setup.pending.is_some())
     }
 
     pub(super) fn render_service_setup(
@@ -72,27 +55,47 @@ impl RmtDeskApp {
         p: Palette,
     ) {
         let language = self.config.language;
-        let Some(mut setup) = self.service_setup.take() else {
-            return;
-        };
+        let mut setup = self
+            .service_setup
+            .take()
+            .unwrap_or_else(|| ServiceSetup::new(&self.config));
+        let shared = !self.config.uses_embedded_server();
         let mut apply = false;
         let mut restore_local = false;
         surface_card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            card_header(ui, p, Icon::Network, text!(language, SharedService), None);
-            ui.add_space(5.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), CONTROL),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if shared {
+                        let (dot, label, bg, fg) = self.signaling_badge_info(p);
+                        status_pill(ui, dot, label, bg, fg);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        card_header(
+                            ui,
+                            p,
+                            Icon::Network,
+                            text!(language, PublicNetworkAccess),
+                            None,
+                        );
+                    });
+                },
+            );
+            ui.add_space(XS);
             ui.label(
                 RichText::new(text!(language, SharedServiceHint))
-                    .size(12.5)
+                    .size(SMALL_TEXT)
                     .color(p.text_secondary),
             );
-            ui.add_space(8.0);
+            ui.add_space(SM);
 
             let testing = setup.pending.is_some();
             ui.add_enabled_ui(!testing, |ui| {
                 let width = ui.available_width().min(460.0);
                 ui.label(text!(language, SharedServiceAddress));
-                compact_input(
+                if compact_input(
                     ui,
                     p,
                     "remote_service_address",
@@ -100,11 +103,15 @@ impl RmtDeskApp {
                     "tls://rmt.example.com:443",
                     width,
                     false,
-                );
-                ui.add_space(6.0);
+                )
+                .changed()
+                {
+                    setup.error = None;
+                }
+                ui.add_space(XS);
                 if !is_cloud_address(&setup.address) && !setup.address.trim().is_empty() {
                     ui.label(text!(language, SharedServiceToken));
-                    compact_input(
+                    if compact_input(
                         ui,
                         p,
                         "remote_service_token",
@@ -112,7 +119,11 @@ impl RmtDeskApp {
                         text!(language, SharedServiceTokenHint),
                         width,
                         true,
-                    );
+                    )
+                    .changed()
+                    {
+                        setup.error = None;
+                    }
                 } else {
                     ui.label(
                         RichText::new(text!(language, CloudAddressHelp))
@@ -132,32 +143,32 @@ impl RmtDeskApp {
                     }
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(SM);
                 ui.horizontal_wrapped(|ui| {
                     apply = primary_button(
                         ui,
                         p,
                         Some(Icon::Check),
                         text!(language, CheckAndConnectService),
-                        Vec2::new(142.0, 32.0),
+                        Vec2::new(142.0, FIELD),
                     )
                     .clicked();
-                    if !self.config.uses_embedded_server() {
+                    if shared {
                         restore_local =
-                            secondary_button(ui, p, text!(language, UseLocalService), 32.0)
+                            secondary_button(ui, p, text!(language, UseLocalService), FIELD)
                                 .clicked();
                     }
                 });
             });
             if testing {
-                ui.add_space(5.0);
+                ui.add_space(XS);
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(text!(language, CheckingSharedService));
                 });
             }
             if let Some(error) = &setup.error {
-                ui.add_space(5.0);
+                ui.add_space(XS);
                 ui.label(RichText::new(error).size(12.0).color(p.danger_text));
             }
         });
@@ -217,7 +228,7 @@ impl RmtDeskApp {
     }
 
     pub(super) fn poll_service_check(&mut self, ctx: &egui::Context) {
-        if self.nav_tab != NavTab::Remote {
+        if self.nav_tab != NavTab::Settings || self.settings_tab != SettingsTab::Network {
             self.service_setup = None;
             return;
         }

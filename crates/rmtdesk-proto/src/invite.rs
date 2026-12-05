@@ -159,10 +159,31 @@ impl Invitation {
     }
 
     pub fn remaining_secs(&self) -> u64 {
-        self.expires_at
-            .saturating_duration_since(Instant::now())
-            .as_secs()
+        self.remaining_secs_at(Instant::now())
     }
+
+    fn remaining_secs_at(&self, now: Instant) -> u64 {
+        let remaining = self.expires_at.saturating_duration_since(now);
+        remaining
+            .as_secs()
+            .saturating_add(u64::from(remaining.subsec_nanos() != 0))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn countdown_reaches_zero_only_when_an_invitation_expires() {
+    let invite = Invitation::generate(Duration::from_secs(300));
+    assert_eq!(invite.remaining_secs_at(invite.created_at), 300);
+    assert_eq!(
+        invite.remaining_secs_at(invite.expires_at - Duration::from_millis(1)),
+        1
+    );
+    assert_eq!(invite.remaining_secs_at(invite.expires_at), 0);
+    assert_eq!(
+        invite.remaining_secs_at(invite.expires_at + Duration::from_secs(1)),
+        0
+    );
 }
 
 /// Unbiased 8-digit decimal CSPRNG code (`00000000`..=`99999999`).

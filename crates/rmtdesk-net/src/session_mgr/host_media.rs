@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
-use rmtdesk_ffi::audio::{AudioCapturer, AUDIO_CHANNELS, AUDIO_FRAME_SAMPLES_PER_CH, AUDIO_SAMPLE_RATE};
+use rmtdesk_ffi::audio::{
+    AudioCapturer, AUDIO_CHANNELS, AUDIO_FRAME_SAMPLES_PER_CH, AUDIO_SAMPLE_RATE,
+};
 use rmtdesk_ffi::capture::DesktopCapturer;
 use rmtdesk_ffi::codec::H264Encoder;
 use rmtdesk_ffi::input::InputInjector;
@@ -16,7 +18,10 @@ use rmtdesk_proto::session::{MonitorInfo, QualityPreset, SessionMsg, VideoCodec}
 
 use crate::NetError;
 
-use super::display::{draw_synthetic_frame, enumerate_source_monitors, resolve_monitor_rect, AudioSource, CaptureSource};
+use super::display::{
+    draw_synthetic_frame, enumerate_source_monitors, resolve_monitor_rect, AudioSource,
+    CaptureSource,
+};
 
 pub(super) enum CaptureThreadCmd {
     SetQuality { tier: QualityPreset, bitrate: u32 },
@@ -323,6 +328,9 @@ fn host_capture_encode_thread(
     };
 
     let start = Instant::now();
+    // Keep an epoch-based value on the wire for older viewers, but derive
+    // subsequent frame times from the capture clock.
+    let stream_epoch_ms = now_ms();
     let mut seq = 1u32;
     let mut force_key = true;
     let mut synth_tick = 0u32;
@@ -423,12 +431,15 @@ fn host_capture_encode_thread(
             }
             Err(mpsc::error::TrySendError::Closed(_)) => return,
         };
-        let ts_100ns = (start.elapsed().as_nanos() / 100) as i64;
+        let capture_time = start.elapsed();
+        let ts_100ns = i64::try_from(capture_time.as_nanos() / 100).unwrap_or(i64::MAX);
 
         let encoded_opt: Option<(Vec<u8>, bool)> = match source {
             CaptureSource::Native => {
                 if let Some(ref mut cap) = capturer {
-                    match cap.capture_frame_with_refresh(target_interval.as_millis() as u32, force_key) {
+                    match cap
+                        .capture_frame_with_refresh(target_interval.as_millis() as u32, force_key)
+                    {
                         Ok(frame) => {
                             if frame.width != src_w || frame.height != src_h {
                                 src_w = frame.width;
@@ -516,7 +527,8 @@ fn host_capture_encode_thread(
             }
             let msg = SessionMsg::VideoFrame {
                 seq,
-                timestamp_ms: now_ms(),
+                timestamp_ms: stream_epoch_ms
+                    .saturating_add(u64::try_from(capture_time.as_millis()).unwrap_or(u64::MAX)),
                 is_keyframe,
                 codec: VideoCodec::H264AnnexB,
                 width: enc_w as u16,

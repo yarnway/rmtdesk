@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::i18n::Language;
-use rmtdesk_net::proxy::ProxyMode;
 use rmtdesk_ffi::platform::{local_appdata_dir, secret_protect, secret_unprotect};
+use rmtdesk_net::proxy::ProxyMode;
 use rmtdesk_proto::identity::{DeviceId, DeviceIdentity};
 use rmtdesk_proto::invite::{CodeVerificationKind, ConnectAuthMode};
 use rmtdesk_proto::session::ALL_MONITORS_INDEX;
@@ -25,6 +25,24 @@ pub enum MacKeyMapping {
 
 impl MacKeyMapping {
     pub const ALL: [Self; 3] = [Self::SwapCtrlCmd, Self::WinAsCmd, Self::None];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+impl From<ThemeMode> for egui::ThemePreference {
+    fn from(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::System => Self::System,
+            ThemeMode::Light => Self::Light,
+            ThemeMode::Dark => Self::Dark,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +100,8 @@ pub struct AppConfig {
     pub default_view_only: bool,
     #[serde(default = "default_true")]
     pub dark_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_mode: Option<ThemeMode>,
     #[serde(default)]
     pub language: Language,
     #[serde(default, alias = "unattended_enabled")]
@@ -149,6 +169,7 @@ impl Default for AppConfig {
             mac_key_mapping: MacKeyMapping::SwapCtrlCmd,
             default_view_only: false,
             dark_mode: true,
+            theme_mode: Some(ThemeMode::System),
             language: Language::default(),
             permanent_code_enabled: false,
             permanent_code_auto_accept: true,
@@ -162,6 +183,24 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn appearance(&self) -> ThemeMode {
+        self.theme_mode.unwrap_or(if self.dark_mode {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        })
+    }
+
+    pub fn set_appearance(&mut self, mode: ThemeMode) {
+        self.theme_mode = Some(mode);
+        // Preserve the preference if this profile is opened by an older client.
+        match mode {
+            ThemeMode::Dark => self.dark_mode = true,
+            ThemeMode::Light => self.dark_mode = false,
+            ThemeMode::System => {}
+        }
+    }
+
     fn embedded_server_address(&self) -> String {
         format!("127.0.0.1:{}", self.embedded_server_port)
     }
@@ -180,8 +219,8 @@ impl AppConfig {
 
     pub fn use_shared_server(&mut self, address: String, token: String) {
         if self.uses_embedded_server() {
-            self.embedded_server_token = (!self.server_token.is_empty())
-                .then(|| std::mem::take(&mut self.server_token));
+            self.embedded_server_token =
+                (!self.server_token.is_empty()).then(|| std::mem::take(&mut self.server_token));
         }
         self.embedded_server_enabled = false;
         self.server_addr = address;
@@ -375,10 +414,16 @@ pub fn load_or_create_identity(data_dir: &Path) -> DeviceIdentity {
                     key.copy_from_slice(&plain);
                     decoded_key = Some(key);
                 }
-                Ok(_) => tracing::warn!(path = %path.display(), "invalid identity.bin payload length"),
-                Err(error) => tracing::warn!(%error, path = %path.display(), "failed to unprotect identity.bin"),
+                Ok(_) => {
+                    tracing::warn!(path = %path.display(), "invalid identity.bin payload length")
+                }
+                Err(error) => {
+                    tracing::warn!(%error, path = %path.display(), "failed to unprotect identity.bin")
+                }
             },
-            Err(error) => tracing::warn!(%error, path = %path.display(), "failed to read identity.bin"),
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "failed to read identity.bin")
+            }
         }
         if let Some(key) = decoded_key {
             return DeviceIdentity::from_secret_bytes(key);
@@ -458,12 +503,30 @@ mod tests {
     }
 
     #[test]
+    fn theme_modes_resolve_legacy_profiles_and_keep_the_old_client_preference() {
+        let old = r#"{"server_addr":"127.0.0.1:21116","server_token":"","dark_mode":false}"#;
+        let mut config: AppConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(config.appearance(), ThemeMode::Light);
+        config.set_appearance(ThemeMode::Dark);
+        assert!(config.dark_mode);
+        config.set_appearance(ThemeMode::System);
+        assert!(config.dark_mode);
+        let round_trip: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(round_trip.appearance(), ThemeMode::System);
+        assert_eq!(AppConfig::default().appearance(), ThemeMode::System);
+    }
+
+    #[test]
     fn shared_service_selection_preserves_local_credentials_separately() {
         let data = tempfile::tempdir().unwrap();
         let mut config = AppConfig::default();
         config.use_embedded_server();
         config.server_token = "local-test-token".into();
-        config.use_shared_server("server.example.test:21116".into(), "shared-test-token".into());
+        config.use_shared_server(
+            "server.example.test:21116".into(),
+            "shared-test-token".into(),
+        );
         config.try_save(data.path()).unwrap();
 
         let mut restored = AppConfig::load(data.path());

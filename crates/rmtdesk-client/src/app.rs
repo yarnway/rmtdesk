@@ -37,10 +37,10 @@ use crate::connection_form::ConnectionForm;
 use crate::icon::build_app_icon;
 use crate::icons::{draw_icon, paint_icon, Icon};
 use crate::theme::{
-    apply_theme, card_header, compact_input, danger_button, hairline_divider, icon_close_button,
-    icon_pill_button, icon_segmented_tabs, inset_plate, install_fonts, nav_item_button,
-    primary_button, secondary_button, status_pill, styled_input_with_action, surface_card,
-    InputAction, Palette, StyledInput,
+    apply_appearance, card_header, compact_input, danger_button, hairline_divider,
+    icon_close_button, icon_pill_button, icon_segmented_tabs, inset_plate, install_fonts,
+    install_themes, nav_item_button, primary_button, secondary_button, status_pill,
+    styled_input_with_action, surface_card, GlassBackdrop, InputAction, Palette, StyledInput,
 };
 use crate::updater::UpdateState;
 use crate::viewer_input::ViewerInputTracker;
@@ -86,6 +86,12 @@ struct PendingConsentUi {
     allow_control: bool,
     allow_audio: bool,
     selected_monitor: u32,
+}
+
+struct DeviceAliasEdit {
+    device_id: String,
+    name: String,
+    focus: bool,
 }
 
 struct HeaderNotice {
@@ -145,6 +151,8 @@ pub struct RmtDeskApp {
     session_options_open: bool,
     monitor_popover_open: bool,
     is_fullscreen: bool,
+    auto_hide_viewer_toolbar: bool,
+    viewer_toolbar_revealed: bool,
     video_fit_window: bool,
     audio_muted: bool,
     release_input_pending: bool,
@@ -155,11 +163,18 @@ pub struct RmtDeskApp {
     update_state: Arc<StdMutex<UpdateState>>,
 
     // UI Form state
+    glass_backdrop: GlassBackdrop,
+    #[cfg(windows)]
+    native_caption: crate::theme::NativeCaption,
     nav_tab: NavTab,
+    rail_collapsed: bool,
+    focus_quick_connect: bool,
+    editing_device: Option<DeviceAliasEdit>,
     settings_tab: SettingsTab,
     service_setup: Option<ServiceSetup>,
     connection_form: ConnectionForm,
-    device_search: String,
+    favorites_only: bool,
+    device_order: devices::DeviceOrder,
     permanent_code_input: String,
     editing_custom_code: bool,
     reveal_custom_code: bool,
@@ -181,7 +196,8 @@ impl RmtDeskApp {
         config_recovered: bool,
     ) -> Self {
         install_fonts(&cc.egui_ctx);
-        apply_theme(&cc.egui_ctx, config.dark_mode);
+        install_themes(&cc.egui_ctx);
+        apply_appearance(&cc.egui_ctx, config.appearance());
 
         config.autostart_enabled = autostart_is_enabled();
         if config.prevent_sleep {
@@ -323,17 +339,26 @@ impl RmtDeskApp {
             session_options_open: false,
             monitor_popover_open: false,
             is_fullscreen: false,
+            auto_hide_viewer_toolbar: false,
+            viewer_toolbar_revealed: false,
             video_fit_window: true,
             audio_muted: true,
             release_input_pending: false,
             audio_volume: 1.0,
             latest_transfer: None,
             update_state: Arc::new(StdMutex::new(UpdateState::Idle)),
+            glass_backdrop: GlassBackdrop::default(),
+            #[cfg(windows)]
+            native_caption: crate::theme::NativeCaption::default(),
             nav_tab: NavTab::Remote,
+            rail_collapsed: false,
+            focus_quick_connect: false,
+            editing_device: None,
             settings_tab: SettingsTab::General,
             service_setup: None,
             connection_form: ConnectionForm::default(),
-            device_search: String::new(),
+            favorites_only: false,
+            device_order: devices::DeviceOrder::default(),
             permanent_code_input: initial_perm_input,
             editing_custom_code: false,
             reveal_custom_code: false,
@@ -794,8 +819,16 @@ impl RmtDeskApp {
 }
 
 impl eframe::App for RmtDeskApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let p = Palette::for_mode(self.config.dark_mode);
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let p = Palette::for_mode(ctx.theme() == egui::Theme::Dark);
+        #[cfg(windows)]
+        self.native_caption.sync(
+            frame,
+            p,
+            ctx.input(|i| i.viewport().focused.unwrap_or(true)),
+        );
+        #[cfg(not(windows))]
+        let _ = frame;
         self.poll_background(ctx);
         self.track_window_geometry(ctx);
 
@@ -825,7 +858,7 @@ impl eframe::App for RmtDeskApp {
         }
 
         if show_viewer {
-            self.render_viewer_mode(ctx);
+            self.render_viewer_mode(ctx, p);
             self.render_close_confirm_modal(ctx, p);
             return;
         }
@@ -846,50 +879,55 @@ impl eframe::App for RmtDeskApp {
             ctx.request_repaint_after(exp.saturating_duration_since(Instant::now()));
         }
 
-        let win_w = ctx.screen_rect().width();
-        if win_w < 720.0 {
-            self.render_compact_top_nav(ctx, p);
-        } else {
-            self.render_nav_rail(ctx, p);
-        }
+        self.glass_backdrop.paint(ctx, p);
+        self.handle_workspace_shortcuts(ctx);
+        self.render_workspace_bar(ctx, p);
+        self.render_workspace_nav(ctx, p);
 
-        let pad = if win_w < 600.0 { 12.0 } else { 20.0 };
+        let pad = crate::theme::MD;
         let vertical_pad = if ctx.screen_rect().height() < 500.0 {
-            4.0
+            crate::theme::XS
         } else {
-            pad
+            crate::theme::SM
         };
         egui::CentralPanel::default()
-            .frame(
-                Frame::none()
-                    .fill(p.canvas)
-                    .inner_margin(Margin::symmetric(pad, vertical_pad)),
-            )
+            .frame(Frame::none().inner_margin(Margin::symmetric(pad, vertical_pad)))
             .show(ctx, |ui| {
-                if self.close_confirm_open || self.pending_consent.is_some() {
+                if self.close_confirm_open
+                    || self.pending_consent.is_some()
+                    || self.editing_device.is_some()
+                {
                     ui.disable();
                 }
-                let side_margin = ((ui.available_width() - 1040.0) * 0.5).max(0.0);
-                Frame::none()
-                    .inner_margin(Margin::symmetric(side_margin, 0.0))
-                    .show(ui, |ui| {
-                        self.render_main_header(ui, p);
-                        self.render_host_sharing(ui, p);
-                        egui::ScrollArea::vertical()
-                            .id_salt(("main_scroll", self.nav_tab))
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| match self.nav_tab {
-                                NavTab::Remote => self.render_remote_tab(ctx, ui, p),
-                                NavTab::Devices => self.render_devices_tab(ui, p),
-                                NavTab::Settings => self.render_settings_tab(ctx, ui, p),
-                            });
-                    });
+                let available = ui.available_rect_before_wrap();
+                let max_width = match self.nav_tab {
+                    NavTab::Devices => 1440.0,
+                    NavTab::Remote | NavTab::Settings => 1100.0,
+                };
+                let content = egui::Rect::from_min_size(
+                    available.min,
+                    Vec2::new(available.width().min(max_width), available.height()),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
+                    self.render_main_header(ui, p);
+                    self.render_host_sharing(ui, p);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("main_scroll", self.nav_tab))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match self.nav_tab {
+                            NavTab::Remote => self.render_remote_tab(ctx, ui, p),
+                            NavTab::Devices => self.render_devices_tab(ui, p),
+                            NavTab::Settings => self.render_settings_tab(ctx, ui, p),
+                        });
+                });
             });
 
         if self.close_confirm_open {
             self.render_close_confirm_modal(ctx, p);
-        } else {
+        } else if self.pending_consent.is_some() {
             self.render_host_consent(ctx, p);
+        } else {
+            self.render_device_alias_editor(ctx, p);
         }
     }
 

@@ -493,12 +493,32 @@ async fn slow_handshakes_are_bounded_and_do_not_block_registered_devices() {
         let addr = server.tcp_addr;
         let (mut client, _) = register(&connector, addr, &device, &device, false).await;
         let mut stalled = Vec::new();
-        for _ in 0..16 {
+        for _ in 0..17 {
             stalled.push(TcpStream::connect(addr).await.unwrap());
         }
-        let mut excess = TcpStream::connect(addr).await.unwrap();
-        let excess_read = excess.read(&mut [0]).await;
-        assert!(matches!(excess_read, Ok(0)) || excess_read.is_err());
+        // TCP connects and listener admission may be observed in a different order.
+        // Find the socket refused by the 16-slot limit instead of assuming its index.
+        let refused = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(index) = stalled.iter().position(|stream| {
+                    let mut byte = [0];
+                    match stream.try_read(&mut byte) {
+                        Ok(0) => true,
+                        Ok(_) => panic!("unexpected data before the TLS handshake"),
+                        Err(error) => !matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ),
+                    }
+                }) {
+                    break index;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the cloud listener did not refuse an excess handshake");
+        drop(stalled.swap_remove(refused));
 
         write_signal_msg(&mut client, &ClientToServer::Ping { ts_ms: 123 })
             .await

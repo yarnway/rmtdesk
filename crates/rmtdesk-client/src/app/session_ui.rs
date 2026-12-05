@@ -3,10 +3,12 @@ use eframe::egui::{
 };
 
 use crate::icons::{draw_icon, Icon};
-use crate::theme::{card_header, secondary_button, surface_card, Palette};
+use crate::theme::{
+    card_header, secondary_button, surface_card, viewer_overlay_frame, Palette, RADIUS, SM,
+};
 
 pub(super) fn session_card(p: Palette) -> Frame {
-    surface_card(p).inner_margin(Margin::symmetric(18.0, 14.0))
+    surface_card(p)
 }
 
 pub(super) fn session_modal(
@@ -34,7 +36,7 @@ pub(super) fn session_modal(
         .movable(false)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            session_card(p).show(ui, |ui| {
+            viewer_overlay_frame(p).show(ui, |ui| {
                 ui.set_width((screen.width() - 60.0).min(406.0));
                 content(ui);
             });
@@ -89,8 +91,8 @@ pub(super) fn connection_error(ui: &mut egui::Ui, p: Palette, detail: &str) -> e
     Frame::none()
         .fill(p.danger_soft_bg)
         .stroke(Stroke::new(1.0_f32, p.danger.gamma_multiply(0.65)))
-        .rounding(8.0)
-        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .rounding(RADIUS)
+        .inner_margin(Margin::same(SM))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_top(|ui| {
